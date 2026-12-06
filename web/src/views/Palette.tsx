@@ -944,11 +944,15 @@ function PaletteView({
         if (isDeleted(to.mid, to.sid)) return;
         const found = aiSessions.find((s) => s.machine_id === to.mid && s.session_id === to.sid);
         if (found?.archived && !found.assistant) noteArchived(found, true);
+      } else if (to.name === "persona" && to.sid) {
+        const conv = (assistant?.conversations ?? NO_CONVERSATIONS).find((c) => c.session_id === to.sid);
+        const mid = to.mid ?? conv?.machine_id ?? assistant?.machine_id ?? "";
+        if (mid && isDeleted(mid, to.sid)) return;
       }
       onClose();
       go(to);
     },
-    [aiSessions, currentScope, go, onClose],
+    [aiSessions, assistant?.conversations, assistant?.machine_id, currentScope, go, onClose],
   );
 
   if (managing && saved.module && saved.model) {

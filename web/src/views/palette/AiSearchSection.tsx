@@ -130,7 +130,7 @@ export function usePaletteAiSearch({
       searchAbortRef.current = ac;
 
       const modelToUse = modelIdOverride ?? selectedModelId;
-      const isAuto = modelToUse === AI_SEARCH_AUTO_MODEL_ID;
+      const isAuto = modelToUse === AI_SEARCH_AUTO_MODEL_ID && models.length >= 2;
       const latest = latestDataRef.current;
       const candidates = collectAiSearchCandidates(
         latest.sessions,
@@ -166,7 +166,7 @@ export function usePaletteAiSearch({
           setStatus("error");
         });
     },
-    [catalogState, query, selectedModelId],
+    [catalogState, models.length, query, selectedModelId],
   );
 
   const selectModel = useCallback(

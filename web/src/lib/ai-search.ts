@@ -9,7 +9,7 @@ import { byTime } from "./times";
 import type { Machine, Session } from "./types";
 
 export const AI_SEARCH_MODEL_STORAGE_KEY = "persona.aiSearchModel.v1";
-export const AI_SEARCH_AUTO_MODEL_ID = "auto";
+export const AI_SEARCH_AUTO_MODEL_ID = "__auto__";
 export const AI_SEARCH_LOCAL_MODEL_ID = "local-hybrid";
 export const AI_SEARCH_MAX_CANDIDATES = 400;
 

@@ -449,6 +449,9 @@ func loadEnvModels() []resolvedModel {
 				}
 				label := cmp.Or(strings.TrimSpace(spec.Label), model)
 				id := cmp.Or(strings.TrimSpace(spec.ID), fmt.Sprintf("env:%d:%s", i, model))
+				if id == "__auto__" || id == localHybridModelID {
+					id = fmt.Sprintf("env:%d:%s", i, id)
+				}
 				if isBlockedModel(id, label, model, apiKind, baseURL) {
 					continue
 				}
@@ -1444,7 +1447,8 @@ func (m *Module) enrichFromIndex(ctx context.Context, query string, candidates [
 		if out[i].Snippet == "" {
 			out[i].Snippet = sanitizeField(snip, 220)
 		} else if !strings.Contains(out[i].Snippet, snip) {
-			out[i].Snippet = sanitizeField(out[i].Snippet+" · "+snip, 220)
+			// Prepend the matched transcript excerpt so a long unrelated preview never truncates away the only hit.
+			out[i].Snippet = sanitizeField(snip+" · "+out[i].Snippet, 220)
 		}
 	}
 	return out
@@ -1909,8 +1913,11 @@ func (m *Module) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m.writeFence != nil {
-		// Hold the same deletion read-lock fence across final verification and buffered JSON writing as keyword search.
-		m.writeFence(r.Context(), func(isDeleted func(machine, id string) (bool, error)) {
+		// Hold the same deletion read-lock fence across final verification and buffered JSON writing as keyword search,
+		// bounded by finalFenceTimeout so a stalled store lookup cannot delay conversation deletions.
+		fenceCtx, cancelFence := context.WithTimeout(r.Context(), finalFenceTimeout)
+		defer cancelFence()
+		m.writeFence(fenceCtx, func(isDeleted func(machine, id string) (bool, error)) {
 			kept := make([]searchMatch, 0, len(resp.Matches))
 			for _, item := range resp.Matches {
 				if item.MachineID != "" && item.SessionID != "" {
