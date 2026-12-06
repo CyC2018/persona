@@ -852,9 +852,14 @@ function PaletteView({
   const activeKey = shown[active]?.key;
   const setActive = (index: number) => setSelection({ query: q, key: shown[index]?.key ?? "" });
   useLayoutEffect(() => { if (open && activeKey && !hasChoice) setSelection({ query: q, key: activeKey }); }, [open, q, activeKey, hasChoice]);
+  const aiListJustLoadedRef = useRef(false);
   useLayoutEffect(() => {
     const el = rows.current[active];
     setBox(el ? { top: el.offsetTop, height: el.offsetHeight } : null);
+    if (aiListJustLoadedRef.current) {
+      aiListJustLoadedRef.current = false;
+      return;
+    }
     if (input.current === document.activeElement) el?.scrollIntoView({ block: "nearest" });
   }, [active, shown]);
 
@@ -890,6 +895,12 @@ function PaletteView({
   const aiSearchEnabled = open && !managing && !command && text.trim().length > 0;
   const aiMod = aiSearchParts.useModule(aiSearchEnabled);
   const [aiState, setAiState] = useState<PaletteAiSearchState | null>(null);
+  useLayoutEffect(() => {
+    if (aiState?.status === "done" || aiState?.status === "loading") {
+      aiListJustLoadedRef.current = true;
+      if (list.current) list.current.scrollTop = 0;
+    }
+  }, [aiState?.status, aiState?.result]);
   const aiSessions = useMemo(() => {
     if (runtimeSearch.hits.length === 0) return sessions;
     const seen = new Set<string>();
@@ -913,6 +924,7 @@ function PaletteView({
   }, [runtimeSearch.hits, sessions]);
   const openInSplitFromPalette = useCallback(
     (mid: string, sid: string) => {
+      if (!currentScope() || isDeleted(mid, sid)) return;
       onClose();
       void import("../lib/split-stage")
         .then((m) => {
@@ -923,14 +935,20 @@ function PaletteView({
           go({ name: "split" });
         });
     },
-    [go, onClose],
+    [currentScope, go, onClose],
   );
   const openAiRoute = useCallback(
     (to: Route) => {
+      if (!currentScope()) return;
+      if (to.name === "session") {
+        if (isDeleted(to.mid, to.sid)) return;
+        const found = aiSessions.find((s) => s.machine_id === to.mid && s.session_id === to.sid);
+        if (found?.archived && !found.assistant) noteArchived(found, true);
+      }
       onClose();
       go(to);
     },
-    [go, onClose],
+    [aiSessions, currentScope, go, onClose],
   );
 
   if (managing && saved.module && saved.model) {
@@ -982,6 +1000,7 @@ function PaletteView({
           <aiMod.AiSearchDriver
             open={open && !managing}
             enabled={!command}
+            scope={scope}
             query={text}
             sessions={aiSessions}
             assistantConversations={assistant?.conversations ?? NO_CONVERSATIONS}

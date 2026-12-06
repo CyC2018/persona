@@ -1678,30 +1678,18 @@ func registerAiSearch(reg *seam.Registry, s *Service) {
 				if l.Kind != "api" && !models.MessagesAPI(l.API) {
 					continue
 				}
-				list := l.Models
-				if len(list) == 0 && strings.TrimSpace(l.Model) != "" {
-					list = []proto.ProviderModel{{ID: l.Model, Name: l.Model}}
-				}
-				for _, pm := range list {
-					if mID := strings.TrimSpace(pm.ID); mID != "" {
-						if cfg, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: models.LauncherProvider(l.Name), Model: mID}); err == nil {
-							id, lbl, prov := aisearch.FormatLauncherOption(l.Name, l.DisplayName, mID, pm.Name)
-							emit(id, lbl, prov, mID, cfg)
-						}
+				for _, pm := range aisearch.LauncherModels(l.Models, l.Model) {
+					if cfg, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: models.LauncherProvider(l.Name), Model: pm.ID}); err == nil {
+						id, lbl, prov := aisearch.FormatLauncherOption(l.Name, l.DisplayName, pm.ID, pm.Name)
+						emit(id, lbl, prov, pm.ID, cfg)
 					}
 				}
 			}
-			for _, lp := range []string{"legacy.triage", "legacy.ai", "legacy.kb"} {
+			for _, lp := range aisearch.LegacyModelProviders() {
 				if c, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: lp}); err == nil && c.BaseURL != "" && c.Model != "" {
 					emit(lp+"/"+c.Model, c.Model, "hub", c.Model, c)
 				}
 			}
-		}),
-		aisearch.WithDeletedCheck(func(ctx context.Context, machine, id string) (bool, error) {
-			s.conversationWrites.RLock()
-			defer s.conversationWrites.RUnlock()
-			_, del, err := s.deletedConversation(ctx, machine, id)
-			return del, err
 		}),
 		aisearch.WithSessionCatalog(func(ctx context.Context, emit func(hostID, hostName string, sess proto.Session, assistant bool)) {
 			for _, dev := range s.devices(ctx) {
@@ -1715,8 +1703,19 @@ func registerAiSearch(reg *seam.Registry, s *Service) {
 				emit(c.MachineID, "", c, true)
 			}
 		}),
+		aisearch.WithWriteFence(func(ctx context.Context, run func(isDeleted func(machine, id string) (bool, error))) {
+			s.conversationWrites.RLock()
+			defer s.conversationWrites.RUnlock()
+			run(func(m, id string) (bool, error) { _, del, err := s.deletedConversation(ctx, m, id); return del, err })
+		}),
 		aisearch.WithRemoteChat(func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
-			return s.models().AiClient(cfg).Chat(ctx, req)
+			if cfg.RunLauncher != "" {
+				return s.models().AiClient(cfg).Chat(ctx, req)
+			}
+			if cfg.ViaMachine != "" {
+				return aisearch.SafeChatWithTransport(ctx, cfg, req, models.ViaNode{S: s.models(), Machine: cfg.ViaMachine})
+			}
+			return aisearch.SafeDirectChat(ctx, cfg, req)
 		}),
 	))
 }

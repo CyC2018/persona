@@ -188,7 +188,21 @@ describe("split-stage layout model", () => {
     for (let i = 0; i < 6; i++) addSplitPane();
     expect(countPanes(getSplitStageState().layout)).toBe(MAX_SPLIT_PANES);
     const six = collectPanes(getSplitStageState().layout);
-    moveOrDockPane(six[5]!.id, six[0]!.id, "left");
+    for (let i = 0; i < six.length; i++) {
+      assignSplitPane(six[i]!.id, { mid: "node-a", sid: `s${i}` });
+    }
+    // Auto preset with 6 assigned sessions must preserve all 6 panes (never truncating to 4).
+    applySplitPreset("auto");
+    expect(countPanes(getSplitStageState().layout)).toBe(MAX_SPLIT_PANES);
+    expect(collectPanes(getSplitStageState().layout).map((p) => p.target?.sid)).toEqual(["s0", "s1", "s2", "s3", "s4", "s5"]);
+
+    // Self-drop is a true no-op and must not clear maximizedPaneId.
+    const sixAfterAuto = collectPanes(getSplitStageState().layout);
+    toggleMaximizeSplitPane(sixAfterAuto[0]!.id);
+    moveOrDockPane(sixAfterAuto[0]!.id, sixAfterAuto[0]!.id, "left");
+    expect(getSplitStageState().maximizedPaneId).toBe(sixAfterAuto[0]!.id);
+
+    moveOrDockPane(sixAfterAuto[5]!.id, sixAfterAuto[0]!.id, "left");
     expect(countPanes(getSplitStageState().layout)).toBe(MAX_SPLIT_PANES);
   });
 

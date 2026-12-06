@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -405,5 +407,169 @@ func TestFullFleetCatalogRecallAndFailoverCooldown(t *testing.T) {
 	}
 	if len(attempts) != 1 || attempts[0] != "gemini-2.5-flash" || res2.FallbackReason != "switched_to_backup_model" {
 		t.Fatalf("expected cooldown to try healthy backup first, attempts=%v res=%+v", attempts, res2)
+	}
+}
+
+type fakeSnippetStore struct {
+	*platformtest.MemStore
+	queriedKeys [][2]string
+	rows        []db.SearchHitRow
+}
+
+func (f *fakeSnippetStore) SearchAssistantItems(_ context.Context, machines, sessions, _ []string, _ int) ([]db.SearchHitRow, error) {
+	for i := range machines {
+		f.queriedKeys = append(f.queriedKeys, [2]string{machines[i], sessions[i]})
+	}
+	return f.rows, nil
+}
+
+func TestSafeChatWithTransportBlocksRedirectAndCallerCancelDoesNotPoisonCooldown(t *testing.T) {
+	t.Setenv("PERSONA_AI_SEARCH_MODELS_JSON", "")
+	t.Setenv("PERSONA_AI_SEARCH_BASE_URL", "")
+	t.Setenv("PERSONA_AI_SEARCH_BLOCKED_MODELS", "restricted-host")
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("cross-origin redirect target must never receive request via custom transport")
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	// Custom RoundTripper simulates ViaNode routing through another computer.
+	_, err := SafeChatWithTransport(context.Background(), ai.Config{
+		API:     "chat",
+		BaseURL: redirector.URL,
+		APIKey:  "sk-test",
+		Model:   "deepseek-chat",
+		Bearer:  true,
+	}, ai.Request{
+		Messages: []ai.Message{{Role: ai.RoleUser, Content: "test"}},
+	}, http.DefaultTransport)
+	if err == nil || !errors.Is(err, errCrossOrigin) {
+		t.Fatalf("expected errCrossOrigin on custom transport redirect, got %v", err)
+	}
+
+	// Caller cancellation must NOT mark the provider as cooling down for subsequent searches.
+	var attempts []string
+	m := newTestModule(
+		WithLaunchers(func(ctx context.Context, emit func(id, label, provider, model string, cfg ai.Config)) {
+			emit("ds-primary", "DeepSeek Chat", "env", "deepseek-chat", ai.Config{API: "chat", BaseURL: "http://127.0.0.1:19001", APIKey: "sk-1", Model: "deepseek-chat"})
+			emit("gem-backup", "Gemini Flash", "env", "gemini-2.5-flash", ai.Config{API: "chat", BaseURL: "http://127.0.0.1:19002", APIKey: "sk-2", Model: "gemini-2.5-flash"})
+		}),
+		WithChat(func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
+			attempts = append(attempts, cfg.Model)
+			if ctx.Err() != nil {
+				return ai.Reply{}, ctx.Err()
+			}
+			return ai.Reply{Text: `{"matches":[{"id":"s:node-a/1","score":0.9,"reason":"ok"}]}`}, nil
+		}),
+	)
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := m.runSearch(cancelledCtx, searchRequest{
+		Query:         "deploy",
+		AllowFallback: true,
+		Candidates:    []candidate{{ID: "s:node-a/1", MachineID: "node-a", SessionID: "1", Title: "Deploy"}},
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	attempts = nil
+	res, err := m.runSearch(context.Background(), searchRequest{
+		Query:         "deploy",
+		AllowFallback: true,
+		Candidates:    []candidate{{ID: "s:node-a/1", MachineID: "node-a", SessionID: "1", Title: "Deploy"}},
+	})
+	if err != nil {
+		t.Fatalf("follow-up search failed: %v", err)
+	}
+	if len(attempts) != 1 || attempts[0] != "deepseek-chat" || res.ModelID != "ds-primary" {
+		t.Fatalf("caller cancel poisoned primary model cooldown: attempts=%v res=%+v", attempts, res)
+	}
+}
+
+func TestAuthoritativeCatalogIndexFenceTranscriptRecallAndWriteFence(t *testing.T) {
+	t.Setenv("PERSONA_AI_SEARCH_MODELS_JSON", "")
+	t.Setenv("PERSONA_AI_SEARCH_BASE_URL", "")
+	t.Setenv("PERSONA_AI_SEARCH_BLOCKED_MODELS", "")
+
+	base := &platformtest.FakeBase{}
+	store := &fakeSnippetStore{
+		MemStore: base.MemStore(),
+		rows: []db.SearchHitRow{
+			{MachineID: "hub", SessionID: "old-chat", Role: "assistant", Body: "Discussed kubernetes ingress rollout"},
+		},
+	}
+	base.SetStore(store)
+	deletedAtWrite := false
+	m := NewModule(base,
+		WithSessionCatalog(func(ctx context.Context, emit func(hostID, hostName string, sess proto.Session, assistant bool)) {
+			// Emit 80 unrelated newer sessions plus 1 older assistant chat whose title has zero match.
+			for i := 0; i < 80; i++ {
+				emit("node-a", "Workstation", proto.Session{
+					SessionID: "recent-" + string(rune('a'+i%26)) + string(rune('0'+i/26)),
+					Title:     "Daily build log",
+					UpdatedAt: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC).Add(-time.Duration(i) * time.Minute),
+				}, false)
+			}
+			emit("hub", "", proto.Session{
+				SessionID: "old-chat",
+				Title:     "General notes",
+				UpdatedAt: time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC),
+			}, true)
+		}),
+		WithWriteFence(func(ctx context.Context, run func(isDeleted func(machine, id string) (bool, error))) {
+			run(func(machine, id string) (bool, error) {
+				return deletedAtWrite && machine == "hub" && id == "old-chat", nil
+			})
+		}),
+	)
+
+	// 1. Client attempts to forge an unlisted session key; index lookup must exclude it while recalling verified old-chat via transcript hit.
+	body := `{"query":"kubernetes","model_id":"local-hybrid","candidates":[{"id":"j:forged","machine_id":"hub","session_id":"secret-health","title":"Forged","assistant":true}]}`
+	rec := httptest.NewRecorder()
+	m.handleSearch(rec, httptest.NewRequest(http.MethodPost, assistantwire.AiSearchPath, strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, k := range store.queriedKeys {
+		if k[1] == "secret-health" {
+			t.Fatalf("unverified client key leaked to SearchAssistantItems: %+v", store.queriedKeys)
+		}
+	}
+	var resp searchResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Matches) == 0 || resp.Matches[0].ID != "j:old-chat" {
+		t.Fatalf("expected transcript-only match j:old-chat recalled before shortlist cut, got %+v", resp.Matches)
+	}
+
+	// 2. If old-chat is deleted before final write fence, handleSearch strips it cleanly.
+	deletedAtWrite = true
+	rec2 := httptest.NewRecorder()
+	m.handleSearch(rec2, httptest.NewRequest(http.MethodPost, assistantwire.AiSearchPath, strings.NewReader(body)))
+	var resp2 searchResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &resp2)
+	for _, match := range resp2.Matches {
+		if match.ID == "j:old-chat" {
+			t.Fatalf("writeFence failed to strip newly deleted match: %+v", resp2.Matches)
+		}
+	}
+}
+
+func TestCacheKeySeparatesCanonicalIdentityAndQueryCase(t *testing.T) {
+	k1 := computeCacheKey("m1", "Go", 10, false, []candidate{{ID: "s:1", MachineID: "m1", SessionID: "a", Assistant: false}})
+	k2 := computeCacheKey("m1", "go", 10, false, []candidate{{ID: "s:1", MachineID: "m1", SessionID: "a", Assistant: false}})
+	k3 := computeCacheKey("m1", "Go", 10, false, []candidate{{ID: "s:1", MachineID: "m2", SessionID: "a", Assistant: false}})
+	if k1 == k2 {
+		t.Fatalf("expected case-sensitive cache keys")
+	}
+	if k1 == k3 {
+		t.Fatalf("expected canonical MachineID to differentiate cache keys")
 	}
 }

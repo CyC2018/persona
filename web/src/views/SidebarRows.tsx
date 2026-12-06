@@ -671,21 +671,19 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       rememberSessionRow(row);
       if (!row.assistant) recordSmartSessionFocus(row.machine_id, row.session_id);
       // While on Split Stage (/split), a plain click opens or focuses the session inside the active split pane
-      // instead of kicking the user out of Split Stage; Cmd/Ctrl/Shift+Click still opens the full single-chat page.
+      // instead of kicking the user out of Split Stage (still running useGo's drawer-close callback on narrow screens);
+      // Cmd/Ctrl/Shift+Click still opens the full single-chat page.
       if (
         !row.assistant &&
         typeof window !== "undefined" &&
-        window.location.pathname === "/split" &&
-        event.button === 0 &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.shiftKey &&
-        !event.altKey
+        window.location.pathname === "/split"
       ) {
-        event.preventDefault();
-        void import("../lib/split-stage").then((m) =>
-          m.openInFocusedOrEmptySplitPane({ mid: row.machine_id, sid: row.session_id }),
-        );
+        go(to, () => {
+          void import("../lib/split-stage").then((m) =>
+            m.openInFocusedOrEmptySplitPane({ mid: row.machine_id, sid: row.session_id }),
+          );
+          return true;
+        })(event);
         return;
       }
       go(to)(event);

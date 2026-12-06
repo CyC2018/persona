@@ -159,6 +159,23 @@ describe("CollapsibleComposer", () => {
 
     expect(host.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
 
+    // Background send-failure recovery ("unsent") expands so text stays visible without stealing focus from another element.
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    outside.focus();
+    act(() => {
+      sendDraft("m1/s3", { type: "unsent", text: "failed send" });
+    });
+    expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+
+    // Collapse again, then explicit user append expands immediately.
+    act(() => {
+      host.querySelector<HTMLButtonElement>("[data-composer-collapse-btn]")!.click();
+    });
+    expect(host.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
+
     act(() => {
       sendDraft("m1/s3", { type: "append", text: "quoted snippet" });
     });

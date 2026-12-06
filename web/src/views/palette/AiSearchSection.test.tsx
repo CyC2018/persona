@@ -136,6 +136,7 @@ describe("AiSearchSection", () => {
 
     expect(postCalls).toHaveLength(1);
     expect(postCalls[0]?.model_id).toBe("ds-flash");
+    expect(postCalls[0]?.allow_fallback).toBeUndefined();
     expect(postCalls[0]?.query).toBe("chat server");
 
     // Result panel displays hit, reason, confidence, and open-in-split action.

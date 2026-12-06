@@ -43,16 +43,19 @@ import (
 const (
 	maxCandidates        = 500
 	maxCatalogCandidates = 5000
+	maxEnrichCandidates  = 300
 	llmShortlistCap      = 60
 	shortlistLexicalCap  = 42
 	defaultLimit         = 10
 	maxLimit             = 20
 	llmAttemptTimeout    = 10 * time.Second
+	llmBudgetTimeout     = 15 * time.Second
 	totalSearchTimeout   = 18 * time.Second
+	finalFenceTimeout    = 2 * time.Second
 	enrichTimeout        = 500 * time.Millisecond
 	cacheTTL             = 30 * time.Second
 	cacheMaxEntries      = 64
-	maxRequestBodyBytes  = 512 << 10
+	maxRequestBodyBytes  = assistantwire.AiSearchBodyMax
 	maxQueryRunes        = 400
 	modelCacheTTL        = 10 * time.Second
 	modelFailCooldown    = 60 * time.Second
@@ -149,14 +152,66 @@ func FormatLauncherOption(launcherName, displayName, modelID, modelName string) 
 	return id, label, provider
 }
 
+// LauncherModels returns the cleaned model entries advertised by a launcher, falling back to its default model ID.
+func LauncherModels(models []proto.ProviderModel, fallbackModel string) []proto.ProviderModel {
+	if len(models) == 0 {
+		if m := strings.TrimSpace(fallbackModel); m != "" {
+			return []proto.ProviderModel{{ID: m, Name: m}}
+		}
+		return nil
+	}
+	out := make([]proto.ProviderModel, 0, len(models))
+	for _, pm := range models {
+		if id := strings.TrimSpace(pm.ID); id != "" {
+			pm.ID = id
+			out = append(out, pm)
+		}
+	}
+	return out
+}
+
+// LegacyModelProviders lists the hub.json legacy provider bindings checked during AI search model discovery.
+func LegacyModelProviders() []string { return []string{"legacy.triage", "legacy.ai", "legacy.kb"} }
+
 // WithChat overrides all chat execution (used in tests).
 func WithChat(fn func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error)) Option {
 	return func(m *Module) { m.chatFn = fn }
 }
 
-// WithRemoteChat supplies a chat runner used only for ViaMachine / RunLauncher models; direct HTTP stays on SafeDirectChat.
+// WithRemoteChat supplies a chat runner used for ViaMachine / RunLauncher models.
 func WithRemoteChat(fn func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error)) Option {
 	return func(m *Module) { m.remoteChatFn = fn }
+}
+
+// WithWriteFence wraps both batch deletion checks and final buffered response writing under the assistant's deletion read-lock fence.
+func WithWriteFence(fn func(ctx context.Context, run func(isDeleted func(machine, id string) (bool, error)))) Option {
+	return func(m *Module) {
+		m.writeFence = fn
+		if fn != nil && m.filterDeletedFn == nil {
+			m.filterDeletedFn = func(ctx context.Context, keys [][2]string) (map[[2]string]bool, error) {
+				out := map[[2]string]bool{}
+				seen := map[[2]string]bool{}
+				var checkErr error
+				fn(ctx, func(isDeleted func(machine, id string) (bool, error)) {
+					for _, k := range keys {
+						if seen[k] {
+							continue
+						}
+						seen[k] = true
+						del, err := isDeleted(k[0], k[1])
+						if err != nil {
+							checkErr = err
+							return
+						}
+						if del {
+							out[k] = true
+						}
+					}
+				})
+				return out, checkErr
+			}
+		}
+	}
 }
 
 // WithSessionCatalog supplies live hub sessions across connected devices so AI search covers the full fleet even when a client sidebar is paged.
@@ -355,16 +410,25 @@ func (t noCrossOriginTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return base.RoundTrip(req)
 }
 
-// SafeDirectChat invokes ai.NewWith using a transport that blocks cross-origin redirects and blocked hosts.
-func SafeDirectChat(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
+// SafeChatWithTransport invokes ai.NewWith using base wrapped in noCrossOriginTransport so both direct and
+// ViaMachine-routed calls block cross-origin redirects and excluded hosts identically.
+func SafeChatWithTransport(ctx context.Context, cfg ai.Config, req ai.Request, base http.RoundTripper) (ai.Reply, error) {
 	if isBlockedModel(cfg.Model, cfg.BaseURL, cfg.API) {
 		return ai.Reply{}, errBlockedModel
 	}
 	if !isValidAPIKind(cfg.API) {
 		return ai.Reply{}, errUnknownModel
 	}
-	client := ai.NewWith(cfg, noCrossOriginTransport{base: http.DefaultTransport})
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	client := ai.NewWith(cfg, noCrossOriginTransport{base: base})
 	return client.Chat(ctx, req)
+}
+
+// SafeDirectChat invokes ai.NewWith using a transport that blocks cross-origin redirects and excluded hosts.
+func SafeDirectChat(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
+	return SafeChatWithTransport(ctx, cfg, req, http.DefaultTransport)
 }
 
 func loadEnvModels() []resolvedModel {
@@ -450,7 +514,7 @@ var synonymGroups = [][]string{
 	{"split", "分屏", "多屏", "分栏", "pane", "多会话"},                        // i18n-ignore: bilingual search synonym table
 	{"search", "搜索", "查找", "检索", "query", "find"},                     // i18n-ignore: bilingual search synonym table
 	{"paper", "论文", "文献", "综述", "review", "survey", "arxiv", "doi"},   // i18n-ignore: bilingual search synonym table
-	{"finance", "量化", "回测", "策略", "market", "analytics"},               // i18n-ignore: bilingual search synonym table
+	{"finance", "量化", "回测", "策略", "market", "analytics"},              // i18n-ignore: bilingual search synonym table
 	{"bug", "报错", "修复", "异常", "崩溃", "error", "fix", "crash", "debug"}, // i18n-ignore: bilingual search synonym table
 	{"mobile", "手机", "ios", "安卓", "android", "移动端", "小屏"},             // i18n-ignore: bilingual search synonym table
 	{"perf", "性能", "卡顿", "优化", "提速", "latency", "memory", "内存"},       // i18n-ignore: bilingual search synonym table
@@ -1041,12 +1105,12 @@ func newResultCache() *resultCache {
 
 func computeCacheKey(modelSig, query string, limit int, allowFallback bool, candidates []candidate) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%d\x00%t\x00", modelSig, strings.ToLower(strings.TrimSpace(query)), limit, allowFallback)
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%d\x00%t\x00%s\x00", modelSig, strings.TrimSpace(query), limit, allowFallback, strings.Join(configuredBlockedSubstrings(), ","))
 	for _, c := range candidates {
 		_, _ = fmt.Fprintf(
 			h,
-			"%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
-			c.ID, c.Title, c.Space, c.Cwd, c.Branch, c.State, c.Snippet, c.UpdatedAt,
+			"%s\x1f%s\x1f%s\x1f%t\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+			c.ID, c.MachineID, c.SessionID, c.Assistant, c.Agent, c.Title, c.Space, c.Cwd, c.Branch, c.State, c.Snippet, c.UpdatedAt,
 		)
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -1113,6 +1177,7 @@ type Module struct {
 	discoverLaunchers func(ctx context.Context, emit func(id, label, provider, model string, cfg ai.Config))
 	sessionCatalog    func(ctx context.Context, emit func(hostID, hostName string, sess proto.Session, assistant bool))
 	filterDeletedFn   func(ctx context.Context, keys [][2]string) (map[[2]string]bool, error)
+	writeFence        func(ctx context.Context, run func(isDeleted func(machine, id string) (bool, error)))
 	chatFn            func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error)
 	remoteChatFn      func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error)
 	caller            llmCaller
@@ -1314,7 +1379,7 @@ func (m *Module) filterDeletedMatches(ctx context.Context, matches []searchMatch
 	return out, nil
 }
 
-func (m *Module) enrichFromIndex(ctx context.Context, query string, candidates []candidate) []candidate {
+func (m *Module) enrichFromIndex(ctx context.Context, query string, candidates []candidate, allowedIndexKeys map[[2]string]bool) []candidate {
 	st, ok := m.base.Store().(snippetStore)
 	if !ok || st == nil {
 		return candidates
@@ -1323,17 +1388,33 @@ func (m *Module) enrichFromIndex(ctx context.Context, query string, candidates [
 	if len(words) == 0 {
 		return candidates
 	}
-	machines := make([]string, 0, len(candidates))
-	sessions := make([]string, 0, len(candidates))
-	idxByKey := make(map[[2]string]int, len(candidates))
+	machines := make([]string, 0, min(len(candidates), maxEnrichCandidates))
+	sessions := make([]string, 0, min(len(candidates), maxEnrichCandidates))
+	idxByKey := make(map[[2]string]int, min(len(candidates), maxEnrichCandidates))
+	tryAdd := func(i int, c candidate) {
+		if len(machines) >= maxEnrichCandidates || c.MachineID == "" || c.SessionID == "" {
+			return
+		}
+		k := [2]string{c.MachineID, c.SessionID}
+		if allowedIndexKeys != nil && !allowedIndexKeys[k] {
+			return
+		}
+		if _, exists := idxByKey[k]; exists {
+			return
+		}
+		idxByKey[k] = i
+		machines = append(machines, c.MachineID)
+		sessions = append(sessions, c.SessionID)
+	}
+	// Query indexed assistant conversations first so transcript-only hits are never crowded out by large agent fleets.
 	for i, c := range candidates {
-		if c.MachineID != "" && c.SessionID != "" {
-			k := [2]string{c.MachineID, c.SessionID}
-			if _, exists := idxByKey[k]; !exists {
-				idxByKey[k] = i
-				machines = append(machines, c.MachineID)
-				sessions = append(sessions, c.SessionID)
-			}
+		if c.Assistant {
+			tryAdd(i, c)
+		}
+	}
+	for i, c := range candidates {
+		if !c.Assistant {
+			tryAdd(i, c)
 		}
 	}
 	if len(machines) == 0 {
@@ -1462,16 +1543,20 @@ func catalogCandidateFromProto(hostID, hostName string, sess proto.Session, assi
 	}, true
 }
 
-func (m *Module) mergeCatalogCandidates(ctx context.Context, clientCandidates []candidate) []candidate {
+// mergeCatalogCandidates merges authoritative server catalog sessions with client candidates.
+// When sessionCatalog is configured, server entries take precedence for canonical identity/routing fields,
+// and allowedIndexKeys restricts transcript index lookups strictly to server-verified catalog sessions.
+func (m *Module) mergeCatalogCandidates(ctx context.Context, clientCandidates []candidate) ([]candidate, map[[2]string]bool) {
 	if m.sessionCatalog == nil {
-		return clientCandidates
+		return clientCandidates, nil
 	}
+	clientByID := make(map[string]candidate, len(clientCandidates))
+	for _, c := range clientCandidates {
+		clientByID[c.ID] = c
+	}
+	allowedIndexKeys := make(map[[2]string]bool, 64)
 	seen := make(map[string]bool, len(clientCandidates)+64)
 	out := make([]candidate, 0, min(len(clientCandidates)+64, maxCatalogCandidates))
-	for _, c := range clientCandidates {
-		seen[c.ID] = true
-		out = append(out, c)
-	}
 	m.sessionCatalog(ctx, func(hostID, hostName string, sess proto.Session, assistant bool) {
 		if len(out) >= maxCatalogCandidates {
 			return
@@ -1481,9 +1566,32 @@ func (m *Module) mergeCatalogCandidates(ctx context.Context, clientCandidates []
 			return
 		}
 		seen[cand.ID] = true
+		if cand.MachineID != "" && cand.SessionID != "" {
+			allowedIndexKeys[[2]string{cand.MachineID, cand.SessionID}] = true
+		}
+		// Keep authoritative server identity/routing while preserving client-rendered fallback title/snippet if server lacks them.
+		if cli, hasCli := clientByID[cand.ID]; hasCli {
+			if cand.Title == "" && cli.Title != "" {
+				cand.Title = cli.Title
+			}
+			if cand.Snippet == "" && cli.Snippet != "" {
+				cand.Snippet = cli.Snippet
+			}
+		}
 		out = append(out, cand)
 	})
-	return out
+	// Append any client-only entries (e.g. optimistic UI rows) without granting them server transcript-index access.
+	for _, c := range clientCandidates {
+		if len(out) >= maxCatalogCandidates {
+			break
+		}
+		if seen[c.ID] {
+			continue
+		}
+		seen[c.ID] = true
+		out = append(out, c)
+	}
+	return out, allowedIndexKeys
 }
 
 func (m *Module) markModelFailed(id string, now time.Time) {
@@ -1557,15 +1665,29 @@ func (m *Module) runSearch(ctx context.Context, req searchRequest) (searchRespon
 	limit = min(limit, maxLimit)
 
 	candidates := normalizeCandidates(req.Candidates)
-	// Enforce deleted-conversation fence on client-provided candidates before merging live hub catalog.
-	candidates, err := m.filterDeletedCandidates(totalCtx, candidates)
-	if err != nil {
-		return searchResponse{}, err
-	}
-	candidates = m.mergeCatalogCandidates(totalCtx, candidates)
+	// Merge server-authoritative hub catalog first so client payloads cannot forge index keys or routing metadata.
+	candidates, allowedIndexKeys := m.mergeCatalogCandidates(totalCtx, candidates)
 	if len(candidates) == 0 {
 		return searchResponse{Engine: "local-hybrid", TookMS: time.Since(started).Milliseconds(), Matches: make([]searchMatch, 0)}, nil
 	}
+	// Enrich verified candidates from the transcript index BEFORE the shortlist cut so transcript-only matches
+	// are recalled even when their session titles share no words with the query.
+	candidates = m.enrichFromIndex(totalCtx, query, candidates, allowedIndexKeys)
+	ranked := preRankCandidates(query, candidates, started)
+	shortlist := buildLLMShortlist(ranked)
+	shortlistCands := make([]candidate, len(shortlist))
+	for i, item := range shortlist {
+		shortlistCands[i] = item.candidate
+	}
+	// Enforce deleted-conversation fence on the shortlist before any cache lookup or upstream provider dispatch.
+	shortlistCands, err := m.filterDeletedCandidates(totalCtx, shortlistCands)
+	if err != nil {
+		return searchResponse{}, err
+	}
+	if len(shortlistCands) == 0 {
+		return searchResponse{Engine: "local-hybrid", TookMS: time.Since(started).Milliseconds(), Matches: make([]searchMatch, 0)}, nil
+	}
+	shortlist = preRankCandidates(query, shortlistCands, started)
 
 	models := m.discoverModels(totalCtx, req.BypassCache)
 	explicitLocal := reqModelID == localHybridModelID
@@ -1608,24 +1730,6 @@ func (m *Module) runSearch(ctx context.Context, req searchRequest) (searchRespon
 		orderedModels = m.deprioritizeCoolingModels(orderedModels, started)
 	}
 
-	// Pre-rank the full candidate pool first so index enrichment & deletion verification stay bounded even with thousands of fleet sessions.
-	ranked := preRankCandidates(query, candidates, started)
-	shortlist := buildLLMShortlist(ranked)
-	shortlistCands := make([]candidate, len(shortlist))
-	for i, item := range shortlist {
-		shortlistCands[i] = item.candidate
-	}
-	shortlistCands, err = m.filterDeletedCandidates(totalCtx, shortlistCands)
-	if err != nil {
-		return searchResponse{}, err
-	}
-	shortlistCands = m.enrichFromIndex(totalCtx, query, shortlistCands)
-	if len(shortlistCands) == 0 {
-		return searchResponse{Engine: "local-hybrid", TookMS: time.Since(started).Milliseconds(), Matches: make([]searchMatch, 0)}, nil
-	}
-	// Re-rank the enriched shortlist so newly attached transcript snippets boost both LLM prompt order and local fallback.
-	shortlist = preRankCandidates(query, shortlistCands, started)
-
 	modelSig := "local-hybrid"
 	if len(orderedModels) > 0 {
 		m0 := orderedModels[0]
@@ -1652,18 +1756,28 @@ func (m *Module) runSearch(ctx context.Context, req searchRequest) (searchRespon
 
 	var lastErr error
 	if len(orderedModels) > 0 {
+		// Reserve headroom after LLM attempts so local fallback and final deletion verification still complete cleanly.
+		llmCtx, cancelLLM := context.WithTimeout(totalCtx, llmBudgetTimeout)
+		defer cancelLLM()
 		systemPrompt, userPrompt := buildPrompt(query, shortlist, limit)
 		for _, mod := range orderedModels {
-			if totalCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return searchResponse{}, ctx.Err()
+			}
+			if llmCtx.Err() != nil {
 				if lastErr == nil {
-					lastErr = totalCtx.Err()
+					lastErr = llmCtx.Err()
 				}
 				break
 			}
-			callCtx, cancel := context.WithTimeout(totalCtx, llmAttemptTimeout)
+			callCtx, cancel := context.WithTimeout(llmCtx, llmAttemptTimeout)
 			text, err := m.invokeLLM(callCtx, mod.cfg, systemPrompt, userPrompt, 900)
 			cancel()
 			if err != nil {
+				// Never poison provider health cooldown when the caller itself aborted the request.
+				if ctx.Err() != nil {
+					return searchResponse{}, ctx.Err()
+				}
 				m.markModelFailed(mod.option.ID, time.Now())
 				lastErr = err
 				continue
@@ -1675,7 +1789,9 @@ func (m *Module) runSearch(ctx context.Context, req searchRequest) (searchRespon
 				continue
 			}
 			m.clearModelFailed(mod.option.ID)
-			matches, err = m.filterDeletedMatches(totalCtx, matches)
+			finalCtx, cancelFinal := context.WithTimeout(ctx, finalFenceTimeout)
+			matches, err = m.filterDeletedMatches(finalCtx, matches)
+			cancelFinal()
 			if err != nil {
 				return searchResponse{}, err
 			}
@@ -1700,13 +1816,18 @@ func (m *Module) runSearch(ctx context.Context, req searchRequest) (searchRespon
 		}
 	}
 
+	if ctx.Err() != nil {
+		return searchResponse{}, ctx.Err()
+	}
 	fallbackReason := "no_external_model_configured"
 	if explicitLocal {
 		fallbackReason = ""
 	} else if lastErr != nil {
 		fallbackReason = "model_unavailable"
 	}
-	localMatches, err := m.filterDeletedMatches(totalCtx, localHybridMatches(shortlist, limit))
+	finalCtx, cancelFinal := context.WithTimeout(ctx, finalFenceTimeout)
+	localMatches, err := m.filterDeletedMatches(finalCtx, localHybridMatches(shortlist, limit))
+	cancelFinal()
 	if err != nil {
 		return searchResponse{}, err
 	}
@@ -1785,6 +1906,30 @@ func (m *Module) handleSearch(w http.ResponseWriter, r *http.Request) {
 			m.base.Logf("assistant: ai-search: %v", err) // never log the query text
 			apierr.WriteCode(w, http.StatusInternalServerError, "ai_search_failed", i18n.Err("assistant-search.failed"))
 		}
+		return
+	}
+	if m.writeFence != nil {
+		// Hold the same deletion read-lock fence across final verification and buffered JSON writing as keyword search.
+		m.writeFence(r.Context(), func(isDeleted func(machine, id string) (bool, error)) {
+			kept := make([]searchMatch, 0, len(resp.Matches))
+			for _, item := range resp.Matches {
+				if item.MachineID != "" && item.SessionID != "" {
+					del, derr := isDeleted(item.MachineID, item.SessionID)
+					if derr != nil {
+						m.base.Logf("assistant: ai-search: %v", derr)
+						apierr.WriteCode(w, http.StatusInternalServerError, "ai_search_failed", i18n.Err("assistant-search.failed"))
+						return
+					}
+					if del {
+						continue
+					}
+				}
+				kept = append(kept, item)
+			}
+			resp.Matches = kept
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

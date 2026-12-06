@@ -67,8 +67,13 @@ func readRelayed(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 }
 
 func relayLimit(r *http.Request) int64 {
-	if r.Method == http.MethodPost && (r.URL.Path == assistantwire.StarredImportPath || r.URL.Path == assistantwire.StarredImportPreviewPath) {
-		return assistantwire.StarredImportBodyMax
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case assistantwire.StarredImportPath, assistantwire.StarredImportPreviewPath:
+			return assistantwire.StarredImportBodyMax
+		case assistantwire.AiSearchPath:
+			return assistantwire.AiSearchBodyMax
+		}
 	}
 	return busHTTPLimit
 }

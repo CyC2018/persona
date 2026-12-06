@@ -356,10 +356,10 @@ const SplitPaneCard = memo(function SplitPaneCard({
       const computed = rect
         ? resolveFiveRegionDropDirection(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height)
         : (dropRegion ?? "center");
-      const region = resolveAllowedRegion(dropRegion ?? computed, dragged) ?? "center";
+      const region = resolveAllowedRegion(dropRegion ?? computed, dragged);
       setDropRegion(null);
       endSplitDrag();
-      if (!dragged) return;
+      if (!dragged || !region) return;
       e.preventDefault();
       e.stopPropagation();
       if (dragged.kind === "pane") {
@@ -472,13 +472,15 @@ const SplitPaneCard = memo(function SplitPaneCard({
             onClick={() => toggleMaximizeSplitPane(pane.id)}
           />
           {pane.target && (
-            <IconButton
-              icon="external"
-              size={24}
-              iconSize={13}
-              label={t("split-stage.open_full_page")}
-              onClick={() => pane.target && navigate({ name: "session", mid: pane.target.mid, sid: pane.target.sid })}
-            />
+            <span className="hidden @[230px]:inline-flex">
+              <IconButton
+                icon="external"
+                size={24}
+                iconSize={13}
+                label={t("split-stage.open_full_page")}
+                onClick={() => pane.target && navigate({ name: "session", mid: pane.target.mid, sid: pane.target.sid })}
+              />
+            </span>
           )}
           <IconButton
             icon="x"
@@ -684,16 +686,26 @@ function SplitBranchView({
       const teardown = () => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onEnd);
-        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("pointercancel", onCancel);
         target.removeEventListener("lostpointercapture", onLost);
         cleanupDragRef.current = null;
         setDraggingIdx(null);
       };
 
+      let finished = false;
       const commitDrag = () => {
+        if (finished) return;
+        finished = true;
         teardown();
         setPreviewSizes(null);
         setSplitBranchSizes(branch.id, latest);
+      };
+
+      const cancelDrag = () => {
+        if (finished) return;
+        finished = true;
+        teardown();
+        setPreviewSizes(null);
       };
 
       const onEnd = (ev: PointerEvent) => {
@@ -701,18 +713,22 @@ function SplitBranchView({
         commitDrag();
       };
 
+      const onCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        cancelDrag();
+      };
+
       const onLost = () => {
-        commitDrag();
+        cancelDrag();
       };
 
       cleanupDragRef.current = () => {
-        teardown();
-        setPreviewSizes(null);
+        cancelDrag();
       };
 
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onEnd);
-      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("pointercancel", onCancel);
       target.addEventListener("lostpointercapture", onLost);
     },
     [branch.children.length, branch.id, branch.sizes, containerRef, horizontal, setPreviewSizes],
@@ -842,24 +858,19 @@ export function SplitStage({ onToggleSidebar }: { onToggleSidebar: () => void })
     ? allPanes.find((p) => p.id === stage.maximizedPaneId) ?? null
     : null;
 
-  // On first open: drop stale deleted targets (once sessions have loaded) and auto-seed empty panes.
+  // On first open: auto-seed empty panes only when no session is assigned yet.
+  // Never clear an assigned target solely because it is absent from a paged sidebar snapshot
+  // (for example, a historical session opened from AI Search).
   const seededRef = useRef(false);
   useEffect(() => {
     if (seededRef.current) return;
     if (sortedSessions.length === 0) return;
     seededRef.current = true;
-    let clearedStale = false;
-    for (const p of allPanes) {
-      if (p.target && !sessionIndex.has(`${p.target.mid}\u0000${p.target.sid}`)) {
-        assignSplitPane(p.id, null);
-        clearedStale = true;
-      }
-    }
-    const anyValidAssigned = allPanes.some((p) => p.target !== null && sessionIndex.has(`${p.target.mid}\u0000${p.target.sid}`));
-    if (!anyValidAssigned || clearedStale) {
+    const anyAssigned = allPanes.some((p) => p.target !== null);
+    if (!anyAssigned) {
       autoFillSplitPanes(sortedSessions, false);
     }
-  }, [allPanes, sessionIndex, sortedSessions]);
+  }, [allPanes, sortedSessions]);
 
   const handleExit = useCallback(() => {
     const active = allPanes.find((p) => p.id === stage.focusedPaneId)?.target ?? allPanes.find((p) => p.target)?.target;

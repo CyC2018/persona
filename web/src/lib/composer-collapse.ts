@@ -112,10 +112,10 @@ export function probeComposerDomGuard(container: HTMLElement | null): ComposerDo
     }
   }
 
-  // Match real Composer staged-content markers: populated attachments/files, quote bars, pasted blocks, and skill/context chips.
+  // Match real Composer staged-content markers: populated attachments/files, quote bars, forwards, pasted blocks, and skill/context chips.
   const hasStagedContent = Boolean(
     container.querySelector(
-      "[data-composer-attachments] > *, [data-quotes], [data-composer-staged], [data-composer-image-expanded]",
+      "[data-composer-attachments] > *, [data-quotes], [data-forwards], [data-composer-staged], [data-composer-image-expanded]",
     ),
   );
 

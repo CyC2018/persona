@@ -143,6 +143,34 @@ export function buildPresetLayout(preset: SplitPresetId, existingTargets: readon
   }
   const at = (i: number): SplitSessionTarget | null => unique[i] ?? null;
 
+  if (preset === "auto" && unique.length >= 5) {
+    return {
+      kind: "split",
+      id: nextNodeId("split"),
+      direction: "vertical",
+      sizes: [0.5, 0.5],
+      children: [
+        {
+          kind: "split",
+          id: nextNodeId("split"),
+          direction: "horizontal",
+          sizes: [1 / 3, 1 / 3, 1 / 3],
+          children: [makePane(at(0)), makePane(at(1)), makePane(at(2))],
+        },
+        {
+          kind: "split",
+          id: nextNodeId("split"),
+          direction: "horizontal",
+          sizes: unique.length === 5 ? [0.5, 0.5] : [1 / 3, 1 / 3, 1 / 3],
+          children:
+            unique.length === 5
+              ? [makePane(at(3)), makePane(at(4))]
+              : [makePane(at(3)), makePane(at(4)), makePane(at(5))],
+        },
+      ],
+    };
+  }
+
   const effective: Exclude<SplitPresetId, "auto"> =
     preset === "auto"
       ? unique.length <= 2
@@ -682,7 +710,6 @@ export function swapSplitPanes(aId: string, bId: string) {
 /** Move or swap an existing split pane onto any of the 5 dock regions of another pane. */
 export function moveOrDockPane(sourcePaneId: string, targetPaneId: string, region: SplitDockRegion) {
   if (sourcePaneId === targetPaneId) {
-    commit({ ...state, focusedPaneId: targetPaneId, maximizedPaneId: null });
     return;
   }
   const sourcePane = findPaneById(state.layout, sourcePaneId);

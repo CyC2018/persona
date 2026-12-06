@@ -1484,11 +1484,15 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const sort = useAgentSort();
   const rowStyle = useAgentRowStyle();
   const engaged = useSidebarEngaged(groupsRef);
+  const rawFocusRev = useSmartFocusRevision();
+  const heldFocusRevRef = useRef(rawFocusRev);
+  if (!engaged) heldFocusRevRef.current = rawFocusRev;
+  const focusRev = heldFocusRevRef.current;
   const byUpdate = sort === "updated" && grouping !== "state";
   const listMenu = useMenu();
   const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
-  // smart / priority ordering: keep comparator identity stable across session clicks so SectionList never refetches;
-  // smartAgentOrder reads live foreground-focus scores when sorting on mode/state updates.
+  // smart / priority ordering: PagedSessionList applies presentation updates in memory via setPresentation (zero refetch);
+  // holding focusRev while engaged keeps rows still under a hovering pointer until the user moves away.
   const rowOrder = useMemo(
     () => (
       sort === "smart" && grouping !== "state"
@@ -1497,7 +1501,8 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
           ? { compare: priorityOrder() }
           : machineSessionPresentation(machines)
     ),
-    [machines, sort, grouping, pins, mutes],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers in-memory smart re-sort once pointer leaves sidebar
+    [machines, sort, grouping, pins, mutes, sort === "smart" ? focusRev : 0],
   );
   const rowNeedsYou = useCallback((s: Session) => s.view ? s.view.counted === true : runtimeNeedsYou(s) && !rowCards(getState().interactions, s.machine_id, s.session_id).heldOnly, []);
   const filterMenu = useAgentFilterMenu();

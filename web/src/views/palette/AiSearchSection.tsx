@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import {
+  AI_SEARCH_AUTO_MODEL_ID,
   AI_SEARCH_LOCAL_MODEL_ID,
   collectAiSearchCandidates,
   fetchAiSearchModels,
@@ -29,6 +30,7 @@ import { conversationTitle } from "../assistant/conversations";
 export interface UsePaletteAiSearchOptions {
   open: boolean;
   enabled: boolean;
+  scope?: string;
   query: string;
   sessions: readonly Session[];
   assistantConversations: readonly Session[];
@@ -51,6 +53,7 @@ export interface PaletteAiSearchState {
 export function usePaletteAiSearch({
   open,
   enabled,
+  scope = "",
   query,
   sessions,
   assistantConversations,
@@ -66,10 +69,11 @@ export function usePaletteAiSearch({
 
   const searchAbortRef = useRef<AbortController | null>(null);
   const lastQueryRef = useRef(query);
+  const lastScopeRef = useRef(scope);
   const latestDataRef = useRef({ sessions, assistantConversations, machines, preferTab });
   latestDataRef.current = { sessions, assistantConversations, machines, preferTab };
 
-  // Load eligible hub models when the palette opens. Failure marks the hub as unsupported cleanly.
+  // Load eligible hub models when the palette opens or manager scope changes.
   useEffect(() => {
     if (!open || !enabled) return;
     const ac = new AbortController();
@@ -95,19 +99,20 @@ export function usePaletteAiSearch({
         setCatalogState("unsupported");
       });
     return () => ac.abort();
-  }, [enabled, open]);
+  }, [enabled, open, scope]);
 
-  // Any query edit or palette close cancels in-flight AI searches and clears stale results immediately.
+  // Any query edit, scope switch, or palette close cancels in-flight AI searches and clears stale results immediately.
   useEffect(() => {
-    if (!open || lastQueryRef.current !== query) {
+    if (!open || lastQueryRef.current !== query || lastScopeRef.current !== scope) {
       lastQueryRef.current = query;
+      lastScopeRef.current = scope;
       searchAbortRef.current?.abort();
       searchAbortRef.current = null;
       setStatus("idle");
       setResult(null);
       setError("");
     }
-  }, [open, query]);
+  }, [open, query, scope]);
 
   useEffect(() => {
     return () => {
@@ -119,12 +124,13 @@ export function usePaletteAiSearch({
   const executeSearch = useCallback(
     (modelIdOverride?: string, bypassCache = false) => {
       const trimmed = query.trim();
-      if (!trimmed) return;
+      if (!trimmed || (catalogState === "loading" && !modelIdOverride)) return;
       searchAbortRef.current?.abort();
       const ac = new AbortController();
       searchAbortRef.current = ac;
 
       const modelToUse = modelIdOverride ?? selectedModelId;
+      const isAuto = modelToUse === AI_SEARCH_AUTO_MODEL_ID;
       const latest = latestDataRef.current;
       const candidates = collectAiSearchCandidates(
         latest.sessions,
@@ -140,10 +146,11 @@ export function usePaletteAiSearch({
       void runAiSessionSearch(
         {
           query: trimmed,
-          modelId: modelToUse || undefined,
+          modelId: isAuto ? undefined : modelToUse || AI_SEARCH_LOCAL_MODEL_ID,
           limit: 10,
           bypassCache,
-          allowFallback: modelToUse !== AI_SEARCH_LOCAL_MODEL_ID,
+          // Only allow cross-provider failover when the user explicitly selects Auto; pinned models respect strict single-provider consent.
+          allowFallback: isAuto,
           candidates,
         },
         ac.signal,
@@ -159,7 +166,7 @@ export function usePaletteAiSearch({
           setStatus("error");
         });
     },
-    [query, selectedModelId],
+    [catalogState, query, selectedModelId],
   );
 
   const selectModel = useCallback(
@@ -182,7 +189,7 @@ export function usePaletteAiSearch({
   );
 
   const selectedModel = useMemo(() => {
-    if (selectedModelId === AI_SEARCH_LOCAL_MODEL_ID) return null;
+    if (selectedModelId === AI_SEARCH_LOCAL_MODEL_ID || selectedModelId === AI_SEARCH_AUTO_MODEL_ID) return null;
     return models.find((m) => m.id === selectedModelId) ?? models[0] ?? null;
   }, [models, selectedModelId]);
 
@@ -226,10 +233,30 @@ export function AiSearchHeaderControls({
 
   if (!hasQuery || ai.catalogState === "unsupported") return null;
 
-  const isLocalSelected = ai.selectedModelId === AI_SEARCH_LOCAL_MODEL_ID || !ai.selectedModel;
-  const modelBadge = isLocalSelected ? t("palette-ai-search.model_local") : ai.selectedModel!.label;
+  const isCatalogLoading = ai.catalogState === "loading";
+  const isAutoSelected = !isCatalogLoading && ai.selectedModelId === AI_SEARCH_AUTO_MODEL_ID && ai.models.length >= 2;
+  const isLocalSelected = !isCatalogLoading && !isAutoSelected && (ai.selectedModelId === AI_SEARCH_LOCAL_MODEL_ID || !ai.selectedModel);
+  const modelBadge = isCatalogLoading
+    ? t("palette-ai-search.model_loading")
+    : isAutoSelected
+      ? t("palette-ai-search.model_auto")
+      : isLocalSelected
+        ? t("palette-ai-search.model_local")
+        : ai.selectedModel!.label;
   const modelItems: MenuItem[] = [
     { key: "ai-model-heading", label: t("palette-ai-search.model_menu_title"), heading: true, onSelect: () => {} },
+    ...(ai.models.length >= 2
+      ? [
+          {
+            key: "ai-model-auto",
+            label: t("palette-ai-search.model_auto_option"),
+            hint: t("palette-ai-search.model_auto_hint"),
+            radio: true,
+            checked: isAutoSelected,
+            onSelect: () => ai.selectModel(AI_SEARCH_AUTO_MODEL_ID),
+          },
+        ]
+      : []),
     ...ai.models.map((m): MenuItem => ({
       key: `ai-model-${m.id}`,
       label: m.label,
@@ -239,7 +266,7 @@ export function AiSearchHeaderControls({
           ? m.provider
           : undefined,
       radio: true,
-      checked: !isLocalSelected && m.id === ai.selectedModel?.id,
+      checked: !isAutoSelected && !isLocalSelected && m.id === ai.selectedModel?.id,
       onSelect: () => ai.selectModel(m.id),
     })),
     {
@@ -258,7 +285,7 @@ export function AiSearchHeaderControls({
       <button
         type="button"
         data-ai-search-model-btn
-        disabled={ai.status === "loading" || ai.catalogState === "loading"}
+        disabled={ai.status === "loading" || isCatalogLoading}
         aria-label={t("palette-ai-search.model_label")}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
@@ -278,7 +305,7 @@ export function AiSearchHeaderControls({
       <button
         type="button"
         data-ai-search-trigger
-        disabled={ai.status === "loading"}
+        disabled={ai.status === "loading" || isCatalogLoading}
         title={t("palette-ai-search.trigger_title")}
         onClick={(e) => {
           e.preventDefault();

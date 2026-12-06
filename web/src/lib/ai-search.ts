@@ -9,6 +9,7 @@ import { byTime } from "./times";
 import type { Machine, Session } from "./types";
 
 export const AI_SEARCH_MODEL_STORAGE_KEY = "persona.aiSearchModel.v1";
+export const AI_SEARCH_AUTO_MODEL_ID = "auto";
 export const AI_SEARCH_LOCAL_MODEL_ID = "local-hybrid";
 export const AI_SEARCH_MAX_CANDIDATES = 400;
 
@@ -156,6 +157,9 @@ export function resolveSelectedAiSearchModel(
 ): string {
   if (preferredId === AI_SEARCH_LOCAL_MODEL_ID) return AI_SEARCH_LOCAL_MODEL_ID;
   if (models.length === 0) return AI_SEARCH_LOCAL_MODEL_ID;
+  if (preferredId === AI_SEARCH_AUTO_MODEL_ID) {
+    return models.length >= 2 ? AI_SEARCH_AUTO_MODEL_ID : models[0]!.id;
+  }
   if (preferredId && !matchesBlockedFamily(preferredId, blockedFamilies)) {
     const exact = models.find((m) => m.id === preferredId || m.model === preferredId);
     if (exact) return exact.id;

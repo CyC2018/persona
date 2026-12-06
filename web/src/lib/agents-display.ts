@@ -77,13 +77,22 @@ export function refreshAgentsDisplay(fromActivity = false): Promise<void> {
   return work;
 }
 
-let pendingSave: DisplayChange | undefined;
+const pendingSaves: DisplayChange[] = [];
+
+function displayChangeKey(change: DisplayChange): string {
+  return Object.keys(change)[0] ?? "";
+}
 
 export async function saveAgentsDisplay(input: boolean | DisplayChange): Promise<void> {
   credentialOwner();
   const change = typeof input === "boolean" ? { show_botmux: input } : input;
   if (state.saving) {
-    pendingSave = { ...pendingSave, ...change };
+    // Server PUT /api/v1/agents/display-settings accepts strictly one setting per request (sent == 1):
+    // queue distinct keys in order and coalesce only repeated updates to the same key.
+    const key = displayChangeKey(change);
+    const existingIdx = pendingSaves.findIndex((item) => displayChangeKey(item) === key);
+    if (existingIdx >= 0) pendingSaves[existingIdx] = change;
+    else pendingSaves.push(change);
     return;
   }
   const mine = ++revision;
@@ -96,16 +105,15 @@ export async function saveAgentsDisplay(input: boolean | DisplayChange): Promise
   } catch (error) {
     if (mine === revision) set({ ...state, saving: false, error });
   }
-  if (pendingSave && mine === revision) {
-    const queued = pendingSave;
-    pendingSave = undefined;
+  if (pendingSaves.length > 0 && mine === revision) {
+    const queued = pendingSaves.shift()!;
     await saveAgentsDisplay(queued);
   }
 }
 
 export function resetAgentsDisplay() {
   revision++;
-  pendingSave = undefined;
+  pendingSaves.length = 0;
   localSort = undefined;
   localRowStyle = undefined;
   reading = undefined;

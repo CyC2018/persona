@@ -15,6 +15,7 @@ import {
 } from "../../lib/composer-collapse";
 import { COMPOSER_INPUT } from "../../lib/dock-focus";
 import { onDraftEvent, useLeftDraft, useQuotes } from "../../lib/drafts";
+import { useContexts } from "../../lib/links";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { Icon } from "../../ui/icons";
 
@@ -50,8 +51,9 @@ export function CollapsibleComposer({
   const collapsible = isComposerCollapsibleSurface(surfaceMode, isNarrow);
   const leftDraft = useLeftDraft(draftKey);
   const liveQuotes = useQuotes(draftKey);
+  const liveContexts = useContexts(draftKey);
   const hasDraftText = leftDraft.text.trim().length > 0;
-  const hasQuotes = leftDraft.quoted || liveQuotes.list.length > 0;
+  const hasQuotes = leftDraft.quoted || liveQuotes.list.length > 0 || liveContexts.length > 0;
   const hasDraftContent = hasDraftText || hasQuotes;
 
   const computeDefaultCollapsed = useCallback(
@@ -156,14 +158,18 @@ export function CollapsibleComposer({
     }
   }, [collapsed, hasDraftContent, loadingDraft, needsImmediateInput]);
 
-  // External draft mutations (Quote, Edit, Append, Image) expand immediately.
+  // External draft mutations (Quote, Edit, Append, Image) expand immediately when collapsible.
+  // Background send-failure recovery ("unsent") expands so recovered text stays visible without stealing focus from another pane.
   useEffect(() => {
-    return onDraftEvent(draftKey, () => {
+    return onDraftEvent(draftKey, (ev) => {
+      if (!collapsible) return;
       userInteractedRef.current = true;
       setCollapsed(false);
-      focusInnerInput();
+      if (ev.type !== "unsent") {
+        focusInnerInput();
+      }
     });
-  }, [draftKey, focusInnerInput]);
+  }, [collapsible, draftKey, focusInnerInput]);
 
   // Keyboard focus shortcut (⌘I) expands ONLY the targeted composer (never fan-out across all split panes).
   useEffect(() => {
