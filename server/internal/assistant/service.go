@@ -18,7 +18,9 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
@@ -706,6 +708,7 @@ func New(o Options) *Service {
 	reg.Register(integrationRoutes{s: s})
 	reg.Register(source.NewModule(ownerWordsHost{s})) // owner_messages (ownerwords/source; its host: owner_agent_words.go)
 	reg.Register(turnchanges.NewModule(s))            // the Changed files card's switch (#23287)
+	registerAiSearch(reg, s)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()
@@ -1672,4 +1675,54 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func registerAiSearch(reg *seam.Registry, s *Service) {
+	reg.Register(aisearch.NewModule(s,
+		aisearch.WithLaunchers(func(ctx context.Context, emit func(id, label, provider, model string, cfg ai.Config)) {
+			for _, l := range s.storedLaunchers(ctx) {
+				if l.Kind != "api" && !messagesAPI(l.API) {
+					continue
+				}
+				models := l.Models
+				if len(models) == 0 && strings.TrimSpace(l.Model) != "" {
+					models = []proto.ProviderModel{{ID: l.Model, Name: l.Model}}
+				}
+				for _, pm := range models {
+					if mID := strings.TrimSpace(pm.ID); mID != "" {
+						if cfg, err := s.apiConfig(ctx, ModelBinding{Provider: launcherProvider(l.Name), Model: mID}); err == nil {
+							id, lbl, prov := aisearch.FormatLauncherOption(l.Name, l.DisplayName, mID, pm.Name)
+							emit(id, lbl, prov, mID, cfg)
+						}
+					}
+				}
+			}
+			for _, lp := range []string{"legacy.triage", "legacy.ai", "legacy.kb"} {
+				if c := s.legacyModelConfig(ctx, lp); c.BaseURL != "" && c.Model != "" {
+					emit(lp+"/"+c.Model, c.Model, "hub", c.Model, c)
+				}
+			}
+		}),
+		aisearch.WithDeletedCheck(func(ctx context.Context, machine, id string) (bool, error) {
+			s.conversationWrites.RLock()
+			defer s.conversationWrites.RUnlock()
+			_, del, err := s.deletedConversation(ctx, machine, id)
+			return del, err
+		}),
+		aisearch.WithSessionCatalog(func(ctx context.Context, emit func(hostID, hostName string, sess proto.Session, assistant bool)) {
+			for _, dev := range s.devices(ctx) {
+				rows, _ := s.sessions(ctx, dev.ID)
+				for _, row := range rows {
+					emit(dev.ID, dev.Name, row, false)
+				}
+			}
+			chats, _ := s.searchConversations(ctx)
+			for _, c := range chats {
+				emit(c.MachineID, "", c, true)
+			}
+		}),
+		aisearch.WithRemoteChat(func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
+			return s.aiClient(cfg).Chat(ctx, req)
+		}),
+	))
 }
