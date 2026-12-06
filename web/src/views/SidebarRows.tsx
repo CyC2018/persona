@@ -11,7 +11,8 @@ import { useHerdrTabName } from "../lib/agents-display";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { pickMainChat } from "../lib/handoff";
-import { href, navigate, routePath, type Route } from "../lib/router";
+import { stripBase } from "../lib/base";
+import { href, navigate, parse, routePath, type Route } from "../lib/router";
 import { recordSmartSessionFocus } from "../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import { rememberSessionRow, useStore } from "../lib/store";
@@ -497,6 +498,11 @@ function sameProps<P extends { to: Route | null }>(a: P, b: P): boolean {
   return keys.every((key) => (key === "to" ? (a.to && b.to ? routePath(a.to) === routePath(b.to) : a.to === b.to) : Object.is(a[key], b[key])));
 }
 
+/** Base-aware Split Stage route check (supports reverse-proxy sub-paths like `/persona/split` and trailing slashes). */
+export function isSplitStagePath(pathname: string, base?: string): boolean {
+  return parse(stripBase(pathname, base)).name === "split";
+}
+
 export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, active, to, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, keepTrailing = false, hideTitleDetail, leading, subline, pinned = false }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
@@ -676,7 +682,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       if (
         !row.assistant &&
         typeof window !== "undefined" &&
-        window.location.pathname === "/split"
+        isSplitStagePath(window.location.pathname)
       ) {
         go(to, () => {
           void import("../lib/split-stage").then((m) =>
