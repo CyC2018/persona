@@ -201,6 +201,41 @@ test('unprioritized heartbeat cannot reorder working spaces or siblings inside a
   }
 });
 
+test('warm list refresh reuses native sorting while previews, state changes and timed searches stay current', async (t) => {
+  const now = Date.parse('2026-12-05T08:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const make = (last_text, state = 'working') => agent('same', { state, status: state, last_text,
+    updated_at: new Date(now - 30 * 60_000).toISOString(), view: {phase: state, reason: {kind:state === 'needs_you' ? 'terminal_dialog' : 'turn'}, rank:state === 'needs_you' ? 10 : 30} });
+  const { workspace, client } = await opened({sessions: [make('initial preview')]});
+  const calls = [], original = globalThis.agentWorkspaceCoreSort;
+  t.after(() => { globalThis.agentWorkspaceCoreSort = original; });
+  globalThis.agentWorkspaceCoreSort = (wire) => { calls.push(JSON.parse(wire)); return original(wire); };
+  t.mock.timers.tick(2000);
+  workspace.update(client, false);
+  assert.equal(calls.length, 0, 'a clock tick alone does not invalidate an ordinary roster');
+  assert.ok(workspace.adapter.cacheStats().hits > 0, 'warm clock tick hits the native sort cache');
+  const prevHits = workspace.adapter.cacheStats().hits;
+  client.sessions = [make('new unique preview')];
+  workspace.update(client, false);
+  assert.equal(calls.length, 0, 'an unfiltered preview-only change can use the existing projection');
+  assert.ok(workspace.adapter.cacheStats().hits > prevHits, 'preview-only change still hits sort cache');
+  assert.equal(workspace.visibleRows()[0].readData().last_text, 'new unique preview');
+  workspace.setSearch('unique');
+  assert.ok(calls.some(input => input.sessions.some(row => row.last_text === 'new unique preview') && typeof input.settings.now === 'string'));
+  assert.deepEqual(workspace.visibleRows().map(row => row.id), ['same']);
+  workspace.setSearch('since:24h');
+  assert.deepEqual(workspace.visibleRows().map(row => row.id), ['same']);
+  t.mock.timers.tick(24 * 60 * 60_000);
+  workspace.update(client, false);
+  assert.deepEqual(workspace.visibleRows(), [], 'the core reevaluates the expiry with the current clock');
+  workspace.setSearch('');
+  client.sessions = [make('third preview', 'needs_you')];
+  workspace.update(client, false);
+  assert.deepEqual(workspace.groups.find(group => group.id === 'state/needs').rows.map(row => row.id), ['same']);
+  assert.ok(calls.at(-1).sessions.every(row => !('last_text' in row)) && !('now' in calls.at(-1).settings),
+    'unfiltered sort input omits volatile now and last_text');
+});
+
 test('the Agents list reads the manager\'s view over the frozen state and cards', async () => {
   const view = (phase, reason, rank, counted) => ({ phase, reason, rank, ...(counted ? { counted } : {}) });
   const sessions = [
@@ -953,6 +988,26 @@ test('a Projects query uses the same real Hub and machine source inventory witho
   assert.deepEqual(lark.filtered,['two|work|'+two.machine+'|shared']);
   assert.equal(lark.filter_counts.terminal,2);assert.equal(lark.filter_counts.feishu,1);
   assert.deepEqual([workspace.search,workspace.quickFilter,workspace.machineFilter],['other tab','unread','unrelated']);
+});
+
+test('a Projects search with a time window keeps the sessions inside it instead of emptying the list', async () => {
+  // The core resolves `since:` against the `now` its caller supplies and never reads a clock, so the repository
+  // projection has to pass one: without it every row falls outside the window.
+  const ago=hours=>new Date(Date.now()-hours*3600*1000).toISOString();
+  const row=(id,hours)=>{const item=agent(id,{title:'weather',updated_at:ago(hours)});item.group='one';return item;};
+  const recent=row('recent',1), stale=row('stale',72);
+  const {client}=clientFixture();client.directoryMachines=[];
+  const workspace=createAgentWorkspace(undefined,'repo');
+  const inventory=[recent,stale];
+  const query=text=>workspace.repositoryQuery(client,inventory,text,'all','');
+  const key=item=>'one|work|'+item.machine+'|'+item.id;
+  const open=query('weather');
+  assert.deepEqual(open.filtered.sort(),[key(recent),key(stale)].sort(),'without a window both sessions match');
+  assert.equal(open.filter_counts.working,2,'both sessions count without a window');
+  const windowed=query('weather since:24h');
+  assert.deepEqual(windowed.filtered,[key(recent)],'the window keeps the recent session and drops the stale one');
+  assert.equal(windowed.filter_counts.working,1,'the browser counts the rows the window keeps');
+  assert.deepEqual(query('weather since:7d').filtered.sort(),[key(recent),key(stale)].sort(),'a wider window keeps both');
 });
 
 function projectSearchMethods(names, schedule=setTimeout) {

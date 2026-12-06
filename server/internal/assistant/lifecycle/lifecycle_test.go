@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -15,16 +16,17 @@ import (
 var testNow = time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 
 type fakeLifecycleStore struct {
-	mu          sync.Mutex
-	rows        map[string]*db.TodoRow
-	decisions   map[string][]db.TodoDecisionRow
-	hasPolicy   bool
-	policy      policy
-	claimCalls  int
-	lastLimit   int
-	completed   []string
-	claimErr    error
-	decisionErr error
+	mu           sync.Mutex
+	rows         map[string]*db.TodoRow
+	decisions    map[string][]db.TodoDecisionRow
+	hasPolicy    bool
+	policy       policy
+	claimCalls   int
+	lastLimit    int
+	completed    []string
+	claimErr     error
+	decisionErr  error
+	beforeUpdate func()
 }
 
 func newFakeStore(rows ...*db.TodoRow) *fakeLifecycleStore {
@@ -98,6 +100,9 @@ func (f *fakeLifecycleStore) GetTodo(_ context.Context, id string) (*db.TodoRow,
 }
 
 func (f *fakeLifecycleStore) UpdateTodoLifecycle(_ context.Context, id string, claimedReviewAt time.Time, u db.TodoLifecycleUpdate) (bool, error) {
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	row := f.rows[id]
@@ -385,6 +390,44 @@ func TestSweepDetectsManualDecisionWriteback(t *testing.T) {
 	}
 }
 
+func TestSweepLostCASNeverDrivesManualDecisionRepair(t *testing.T) {
+	for _, firstClock := range []bool{false, true} {
+		name := "renewal"
+		row := dueAsk("todo_ask_lost_cas")
+		if firstClock {
+			name = "first clock"
+			created := testNow.Add(-time.Hour)
+			row = &db.TodoRow{ID: "todo_ask_lost_cas", Title: "question", CreatedAt: created, UpdatedAt: created}
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore(row)
+			store.decisions[row.ID] = []db.TodoDecisionRow{{ID: "dec_stale", TodoID: row.ID, Source: db.DecisionManual}}
+			store.beforeUpdate = func() {
+				store.mu.Lock()
+				current := store.rows[row.ID]
+				next := testNow.Add(time.Hour)
+				reopened := testNow.Add(-time.Second)
+				current.ReviewAt = &next // a reopen or another writer takes over before this worker's CAS
+				current.ReopenedAt = &reopened
+				store.mu.Unlock()
+			}
+			called := 0
+			runner := NewRunner(store, store, WithNow(func() time.Time { return testNow }),
+				WithManualDecisionReconciler(func(context.Context, db.TodoDecisionRow) { called++ }))
+			result, err := runner.Sweep(context.Background(), testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.completed != 0 || result.repairSignals != 0 || called != 0 {
+				t.Fatalf("a worker that lost the CAS drove a stale repair: result=%+v calls=%d", result, called)
+			}
+			if store.row(row.ID).DoneAt != nil {
+				t.Fatal("the lost-CAS worker closed the todo")
+			}
+		})
+	}
+}
+
 // TestSweepWritebackOnlyDrivesManualDecisions pins the writeback contract: only Source == manual is re-driven through
 // the root choke point, and among several decisions the newest in-effect manual one is the single signal. Card, agent
 // and thread decisions are system/other channels and must not be relayed by this repair path.
@@ -478,6 +521,84 @@ func TestAgedBriefLinesFormatsAndGuards(t *testing.T) {
 	longLine := strings.TrimPrefix(got[1], "• ")
 	if !strings.HasSuffix(longLine, "…") || len([]rune(longLine)) != 101 {
 		t.Fatalf("long title not clipped to 100 runes plus ellipsis: %d runes %q", len([]rune(longLine)), longLine)
+	}
+}
+
+type fakeFreshnessReviewer struct {
+	review db.TodoFreshnessReview
+	err    error
+	calls  int
+}
+
+func (f *fakeFreshnessReviewer) Refresh(context.Context, string, time.Time) (db.TodoFreshnessReview, error) {
+	f.calls++
+	return f.review, f.err
+}
+
+func TestSweepFreshnessSuppressesNeedsRecheck(t *testing.T) {
+	store := newFakeStore(dueAsk("todo_ask_fresh"))
+	reviewer := &fakeFreshnessReviewer{review: db.TodoFreshnessReview{KeepActive: true}}
+	runner := NewRunner(store, store, WithFreshness(reviewer))
+	result, err := runner.Sweep(context.Background(), testNow)
+	if err != nil || result.claimed != 1 || result.completed != 1 || result.needsRecheck != 0 || result.freshnessRenewed != 1 {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+	row := store.row("todo_ask_fresh")
+	if row.LifecycleState != db.ItemLifecycleActive || row.ReviewAt == nil || !row.ReviewAt.Equal(testNow.Add(24*time.Hour)) {
+		t.Fatalf("renewed row = %+v", row)
+	}
+	if row.DoneAt != nil || row.DoneBy != "" || row.DoneReason != "" || reviewer.calls != 1 {
+		t.Fatalf("freshness closed or skipped the row: %+v, calls %d", row, reviewer.calls)
+	}
+}
+
+func TestSweepFreshnessRenewalStillRunsReconcilerAfterCAS(t *testing.T) {
+	store := newFakeStore(dueAsk("todo_ask_fresh_reconcile"))
+	reviewer := &fakeFreshnessReviewer{review: db.TodoFreshnessReview{KeepActive: true}}
+	called := 0
+	runner := NewRunner(store, store, WithFreshness(reviewer), WithReconciler(func(_ context.Context, row db.TodoRow, _ string, _ bool) error {
+		called++
+		if row.LifecycleState != db.ItemLifecycleActive {
+			t.Fatalf("reconciler row state = %q", row.LifecycleState)
+		}
+		return nil
+	}))
+	result, err := runner.Sweep(context.Background(), testNow)
+	if err != nil || result.completed != 1 || result.freshnessRenewed != 1 || called != 1 {
+		t.Fatalf("result = %+v, reconcile calls %d, err %v", result, called, err)
+	}
+}
+
+func TestSweepFreshnessReadErrorIsInconclusive(t *testing.T) {
+	store := newFakeStore(dueAsk("todo_ask_inconclusive"))
+	reviewer := &fakeFreshnessReviewer{err: errors.New("source timeout")}
+	called := 0
+	runner := NewRunner(store, store, WithFreshness(reviewer), WithReconciler(func(context.Context, db.TodoRow, string, bool) error {
+		called++
+		return nil
+	}))
+	result, err := runner.Sweep(context.Background(), testNow)
+	if err != nil || result.claimed != 1 || result.completed != 0 || result.needsRecheck != 0 || called != 0 {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+	row := store.row("todo_ask_inconclusive")
+	if row.LifecycleState != db.ItemLifecycleActive || row.DoneAt != nil {
+		t.Fatalf("inconclusive row escalated or closed: %+v", row)
+	}
+}
+
+func TestSweepFreshnessDoesNotOverrideExpiry(t *testing.T) {
+	row := dueAsk("todo_ask_expired_fresh")
+	row.ExpiresAt = timePtr(testNow.Add(-time.Hour))
+	store := newFakeStore(row)
+	reviewer := &fakeFreshnessReviewer{review: db.TodoFreshnessReview{KeepActive: true}}
+	runner := NewRunner(store, store, WithFreshness(reviewer))
+	result, err := runner.Sweep(context.Background(), testNow)
+	if err != nil || result.expired != 1 || result.freshnessRenewed != 0 {
+		t.Fatalf("result = %+v, err %v", result, err)
+	}
+	if got := store.row(row.ID).LifecycleState; got != db.ItemLifecycleExpired {
+		t.Fatalf("state = %q", got)
 	}
 }
 

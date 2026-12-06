@@ -6,6 +6,7 @@ package assistantwire
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -159,13 +160,55 @@ type TodoBoardCounts struct {
 	OpenTotal     int `json:"open_total"`
 }
 
+// TodoBoardDueKey: A due bucket of the open to-dos, in display order: overdue, due today in the owner's time zone,
+// and later (a later day, or no due date).
+// A value this side does not know keeps its raw string and is not Valid.
+type TodoBoardDueKey string
+
+const (
+	TodoBoardDueKeyOverdue  TodoBoardDueKey = "overdue"
+	TodoBoardDueKeyDueToday TodoBoardDueKey = "due_today"
+	TodoBoardDueKeyLater    TodoBoardDueKey = "later"
+)
+
+// TodoBoardDueKeys are the values of TodoBoardDueKey, in order.
+var TodoBoardDueKeys = []TodoBoardDueKey{TodoBoardDueKeyOverdue, TodoBoardDueKeyDueToday, TodoBoardDueKeyLater}
+
+// Valid reports whether v is one of TodoBoardDueKeys.
+func (v TodoBoardDueKey) Valid() bool {
+	switch v {
+	case TodoBoardDueKeyOverdue, TodoBoardDueKeyDueToday, TodoBoardDueKeyLater:
+		return true
+	}
+	return false
+}
+
+// TodoBoardDueGroup: one due bucket, its to-dos in the manager's order. Due groups fold nothing, so visible_count
+// equals total_count.
+type TodoBoardDueGroup struct {
+	Key          TodoBoardDueKey  `json:"key"`
+	TotalCount   int              `json:"total_count"`
+	VisibleCount int              `json:"visible_count"`
+	TodoIds      []wireids.TodoID `json:"todo_ids"`
+}
+
+// TodoBoardDue: the open to-dos by when they are due (#19376): every bucket in order, each open to-do in exactly one.
+// next_boundary is the next moment a to-do changes bucket, absent when none will; zone is the owner's time zone the
+// days were read in, absent when unknown.
+type TodoBoardDue struct {
+	Groups       []TodoBoardDueGroup `json:"groups"`
+	NextBoundary time.Time           `json:"next_boundary,omitzero"`
+	Zone         string              `json:"zone,omitempty"`
+}
+
 // TodoBoardProjection: the complete v2 board, even when the list carries only a bounded closed window. Older managers
-// omit project_groups and pending_decisions. An empty array means the manager supplied the field.
+// omit project_groups, pending_decisions and due. An empty array means the manager supplied the field.
 type TodoBoardProjection struct {
 	StatusGroups     []TodoBoardStatusGroup    `json:"status_groups"`
 	DirectionGroups  []TodoBoardDirectionGroup `json:"direction_groups"`
 	ProjectGroups    []TodoBoardProjectGroup   `json:"project_groups,omitzero"`
 	PendingDecisions []TodoPendingDecision     `json:"pending_decisions,omitzero"`
+	Due              *TodoBoardDue             `json:"due,omitempty"`
 	SidebarTree      []TodoBoardSidebarNode    `json:"sidebar_tree"`
 	Counts           TodoBoardCounts           `json:"counts"`
 }
@@ -441,6 +484,7 @@ type TodoDecisionAsk struct {
 	Summary        string                `json:"summary,omitempty"`
 	Recommend      string                `json:"recommend,omitempty"`
 	Link           string                `json:"link,omitempty"`
+	Links          []proto.TodoCardLink  `json:"links,omitempty"`
 	AskedAt        time.Time             `json:"asked_at"`
 	Risk           string                `json:"risk,omitempty"`
 	ResumeTerminal *TodoDecisionTerminal `json:"resume_terminal,omitempty"`
@@ -470,6 +514,10 @@ type TodoDecisionAsk struct {
 	Response    string                      `json:"response,omitempty"`
 	Suggestion  *TodoDecisionRuleSuggestion `json:"suggestion,omitempty"`
 	ForBriefing bool                        `json:"for_briefing,omitempty"`
+	// The ask's card class (answer for a decision; none for any other ask) and its secondary actions in the order a
+	// client draws them (#24104, spec/fixtures/card-actions); the fixed answers stay in responses. Absent from a hub
+	// before #24104.
+	Card *proto.PendingCard `json:"card,omitempty"`
 }
 
 // TodoPendingDecision: A batch-answerable decision and its exact ask round, selected by the manager.
@@ -597,6 +645,8 @@ var todoBoardDefs = map[string]func() any{
 	"TodoBoardProjectGroup":      func() any { return new(TodoBoardProjectGroup) },
 	"TodoBoardSidebarNode":       func() any { return new(TodoBoardSidebarNode) },
 	"TodoBoardCounts":            func() any { return new(TodoBoardCounts) },
+	"TodoBoardDueGroup":          func() any { return new(TodoBoardDueGroup) },
+	"TodoBoardDue":               func() any { return new(TodoBoardDue) },
 	"TodoBoardProjection":        func() any { return new(TodoBoardProjection) },
 	"RepoGate":                   func() any { return new(RepoGate) },
 	"TodoActiveBlocker":          func() any { return new(TodoActiveBlocker) },

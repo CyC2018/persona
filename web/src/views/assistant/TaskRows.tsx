@@ -4,19 +4,19 @@ import { TaskGoal, GoalReturn } from "./TaskGoal";
 // chat no longer draws (their tests still do). The chat reaches views/assistant/Tasks.tsx from the first screen, so
 // these live here and load with the trays, the side panel and the board instead (startup-preload's budget). Only lazy
 // modules and tests import this file: Tasks.tsx must not, or all of it comes back to the first screen.
-import { memo, Suspense, useRef, useState } from "react";
+import { memo, Suspense, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { sanitizeOneLine } from "../../lib/assistant-overview";
 import { taskMeter, taskSubtaskMeter, type TaskCardMetadata, type TaskMeter } from "../../lib/task-cards";
 import { agentRowKey, agentRowLabel, agentRowMark, agentRowTone, todoChipLabel, todoChipState } from "../../lib/task-row-status";
-import type { NeedsYouItem } from "../../lib/assistant-entries";
+import type { NeedsYouItem, RunningTask } from "../../lib/assistant-entries";
 import { field, startFailure, startInFlight, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { removeTask, retryKey, retryTask } from "../../lib/feed-actions";
 import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
 import { acceptedAtRest, awaitsReview, dockAgents, type DockAgent, isCancelled, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, stoppedReason, todoStatus, todoSupervisorLabel, TODO_STATUS_INFO, updateTodo, waitingLine, type Todo, type TodoStatus } from "../../lib/todos";
 import { errorText } from "../../lib/api";
 import { usageLimitLabel } from "../../lib/usage-limit";
-import { openAgent, openTask } from "../../lib/handoff";
+import { openAgent, openTask, taskChatAgents } from "../../lib/handoff";
 import { navigate } from "../../lib/router";
 import { conversationPage } from "../../lib/conversation-page";
 import { backgroundSupervisorTitle } from "../../lib/background-supervisor";
@@ -26,7 +26,7 @@ import type { Interaction, Session } from "../../lib/types";
 import { Button, cx, Menu, toast, useNow } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { Icon } from "../../ui/icons";
-import { acceptanceStands, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
+import { acceptanceStands, checkCount, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
 import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard } from "../chat/Interactions";
@@ -41,6 +41,8 @@ import { statusWord, todoLook } from "../../lib/todo-wait-reason";
 import { TaskResultStatus } from "./TaskResultStatus";
 import { DOCK_CAPSULE, MessageCard, NeedsYouPart, PlanCard, progressOf, statusOf, TaskMark, taskAsk, taskInteraction, useTaskNow, useTodo, type TaskNow } from "./Tasks";
 import { taskPlacementWait } from "../../lib/start-retry";
+import { VerifyDrawerLayout } from "./VerifyDrawerLayout";
+import { CriterionReviewActions } from "./CriterionReviewActions";
 
 const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
 const TaskActivityDetail = lazyPage(() => import("./TaskActivityDetail").then((m) => m.TaskActivityDetail));
@@ -76,6 +78,29 @@ export function useRetrying(todoId: string | undefined): boolean {
 // ── the trays' rows ──
 
 const EMPTY_FEED: FeedItem[] = [];
+
+export function AssistantReviewRow({ item: { card, todo, countsOpen }, waitingForReply }: { item: RunningTask; waitingForReply: boolean }) {
+  const count = checkCount(todo.supervision);
+  const reason = waitingForReply ? "assistant-tasks.review_after_reply"
+    : todo.supervision?.auto_review?.state === "running" ? "assistant-tasks.review_checking"
+    : "assistant-tasks.review_waiting";
+  return (
+    <div data-task-slot={card.id} data-counts-open={countsOpen ? "true" : "false"} className="flex min-w-0 items-start gap-3 px-3 py-2.5">
+      <span aria-hidden className="mt-1 flex w-4 shrink-0 justify-center"><TaskMark status="follow_up" size={8} /></span>
+      <div className="min-w-0 flex-1 break-words">
+        <h3 className="text-sm font-semibold">{todo.title}</h3>
+        <p className="mt-0.5 text-meta text-ink-2">{t(reason)}</p>
+        <div className="mt-0.5 flex flex-wrap items-center gap-x-2">
+          <p className="text-label tabular-nums text-ink-2">{count ? t("assistant-tasks.review_checks_met", { count }) : t("assistant-tasks.review_no_checks")}</p>
+          <Button tone="quiet" size="sm" className="touch-hit ml-auto" onClick={() => openTask(todo.id, todo.manager)}>
+            {t(taskChatAgents(todo).length ? "assistant-tasks.review_open_conversation" : "assistant-tasks.review_open_task")}
+            <Icon name="chevronRight" size={12} />
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /** One slot, one row: live task/session state wins over historical feed metadata. `fresh`: a Finished row the owner has
  *  not opened since it finished (#10922), drawn as new with Just finished's mark and word, as the To-dos page names it. */
@@ -260,7 +285,7 @@ export function OpenEntry({ title, onOpen }: { title: string; onOpen: () => void
 }
 
 /** One-click Pass row for a `user_check` task whose ask payload is absent (e.g. recovered or legacy ledger). */
-function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: string; countsOpenAttr: { "data-counts-open"?: string } }) {
+export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerContent }: { todo: Todo; rowKey?: string; countsOpenAttr?: { "data-counts-open"?: string }; verifyDrawerContent?: ReactNode }) {
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const note = todo.supervision?.reviews?.at(-1)?.note;
@@ -268,7 +293,7 @@ function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: 
     if (submitting.current) return;
     submitting.current = true;
     setBusy(true);
-    updateTodo(todo.id, { done: true }).then(
+    updateTodo(todo.id, { done: true }, verifyDrawerContent != null ? todo.manager : undefined).then(
       (updated) => {
         putTodo({ ...updated, ask: updated.ask });
         void refreshTodos();
@@ -281,6 +306,14 @@ function VerifyPassRow({ todo, rowKey, countsOpenAttr }: { todo: Todo; rowKey?: 
       },
     );
   };
+  if (verifyDrawerContent != null) return (
+    <VerifyDrawerLayout actions={<>
+      <Button tone="primary" size="sm" className="touch-hit font-normal!" busy={busy} disabled={busy} onClick={pass}>{t("assistant-tasks.verify_pass")}</Button>
+      {!todo.goal_review && <CriterionReviewActions todo={todo} disabled={busy} admission={submitting} onBusyChange={setBusy} />}
+    </>}>
+      {verifyDrawerContent}
+    </VerifyDrawerLayout>
+  );
   return (
     <div data-needs-row={rowKey} data-verify-pass-row={todo.id} {...countsOpenAttr} className="flex flex-wrap items-center gap-2 rounded-control bg-field px-3 py-2.5 text-sm">
       {note && <div className="w-full text-sm leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{note}</div>}
@@ -308,7 +341,7 @@ export function openWaitingSession(session: Session): void {
   } else openAgent(session.machine_id, session.session_id);
 }
 
-export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenChat }: { item: NeedsYouItem; nested?: boolean; calmVerify?: boolean; onOpenChat?: () => void }) {
+export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenChat, tray = false }: { item: NeedsYouItem; nested?: boolean; calmVerify?: boolean; onOpenChat?: () => void; /** Drawn by the Needs you tray: a decision offers Later and Don't handle only there (#24222). */ tray?: boolean }) {
   const rowKey = nested ? undefined : item.key;
   if (item.kind === "plan") return <div><PlanCard plan={item.plan} /><OpenEntry title={t("assistant-tasks.needs_group_another")} onOpen={() => navigate(conversationPage(item.plan.conversation, undefined, item.plan.manager))} /></div>;
   if (item.kind === "message") return <MessageCard item={item.item} />;
@@ -349,7 +382,7 @@ export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenC
   if (isDecision(todo))
     return (
       <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className="truncate rounded-control bg-field px-3 py-2.5 text-label text-ink-2">{todo.title}</div>}>
-        <NeedsYouPart key={todo.id + (todo.supervision?.reviews?.at(-1)?.at || todo.decision_review?.review_at || ask?.asked_at)} rowKey={rowKey} hideTitle={nested} decision={todo} onOpenChat={onOpenChat} />
+        <NeedsYouPart key={todo.id + (todo.supervision?.reviews?.at(-1)?.at || todo.decision_review?.review_at || ask?.asked_at)} rowKey={rowKey} hideTitle={nested} decision={todo} onOpenChat={onOpenChat} aside={tray} />
       </Suspense>
     );
   if (ask)
@@ -367,7 +400,7 @@ export function NeedsYouBody({ item, nested = false, calmVerify = false, onOpenC
     );
   return (
     <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className={cx("truncate rounded-control px-3 py-2 text-sm", item.status === "failed" ? "bg-danger-wash" : "bg-field")}>{item.todo.title}</div>}>
-      <NeedsYouPart task={item.todo} status={item.status} rowKey={rowKey} hideTitle={nested} countsOpenAttr={taskOpenAttr} onOpenChat={onOpenChat} />
+      <NeedsYouPart task={item.todo} status={item.status} rowKey={rowKey} hideTitle={nested} countsOpenAttr={taskOpenAttr} onOpenChat={onOpenChat} aside={tray} />
     </Suspense>
   );
 }

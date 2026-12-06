@@ -612,6 +612,48 @@ def machine_metrics(mid, span, step):
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
 MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
+# USAGE_PACE: GET /api/v1/usage/hours sends `pace` (off: a hub from before #21788; the Resources tile then shows today's
+# tokens alone). USAGE_HOUR: the token usage routes answer as if it were half past that hour today ("" for the clock), so
+# shots of today's curve and pace look the same whenever they are taken. usage_today_mock.py sets both (MOCK_PACE=none,
+# MOCK_USAGE_HOUR=<0-23>; the switch freeze, #12737).
+USAGE_PACE = True
+USAGE_HOUR = ""
+
+
+def usage_now():
+    """Now for the token usage routes: the real time, or half past USAGE_HOUR today."""
+    now = time.time()
+    if not USAGE_HOUR.isdigit():
+        return now
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, min(23, int(USAGE_HOUR)), 30, 0, 0, 0, -1))
+
+
+def usage_clock_shift(now):
+    """Seconds from the usage routes' now to this machine's clock: the hours' `t` move by it, so a client that places now
+    by its own clock against the last hour's start (the Resources curve) puts it at USAGE_HOUR's half past, and the
+    curve's last stretch is a slope, not a step. 0 without USAGE_HOUR."""
+    return int(round(time.time() - now)) if USAGE_HOUR.isdigit() else 0
+
+
+def usage_hour_so_far(t, now):
+    """The hour starting at t as far as now has got: whole once over, the hour under way in part, none ahead (a hub
+    sums what it has stored so far)."""
+    part = min(1.0, max(0.0, (now - t) / 3600))
+    return {k: int(v * part) for k, v in usage_history_hour(t).items()}
+
+
+def usage_today_so_far(now):
+    """Today's tokens up to now: its hours added up, the hour under way in part. The days' today, the hours' today and the
+    pace's today are this one sum, as a hub's three answers are (one store, one zone)."""
+    lt = time.localtime(now)
+    t = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    out = {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
+    while t <= now:
+        for k, v in usage_hour_so_far(t, now).items():
+            out[k] += v
+        t += 3600
+    return out
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -698,9 +740,9 @@ def usage_card(mid):
     return {"today": usage_sum(today), "per_minute": int(tot(now_rows) / ((now - (minute - 120)) / 60)), "recent": recent}
 
 
-def usage_history_day(day, part=1.0):
-    """A made-up day of every machine's tokens (the token calendar, #9506), fixed by its date: quieter weekends, a few
-    days off, busier lately, cache reads most of it; part: how much of the day has passed (today)."""
+def usage_history_day(day):
+    """A made-up whole day of every machine's tokens (the token calendar, #9506), fixed by its date: quieter weekends, a
+    few days off, busier lately, cache reads most of it. Today so far is usage_today_so_far."""
     import datetime
     h = int(hashlib.md5(f"day{day.isoformat()}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
     if MOCK_BUSY_TODAY and day == datetime.date.fromtimestamp(time.time()):
@@ -709,7 +751,7 @@ def usage_history_day(day, part=1.0):
         return {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
     ago = (datetime.date.fromtimestamp(T0) - day).days
     trend = 0.45 + 0.55 * max(0.0, 1 - ago / 150)
-    total = (0.3 if day.weekday() >= 5 else 1.0) * trend * (h ** 1.7) * 6.0e9 * part
+    total = (0.3 if day.weekday() >= 5 else 1.0) * trend * (h ** 1.7) * 6.0e9
     return {"in": int(total * 0.0006), "cache_write": int(total * 0.031), "cache_read": int(total * 0.9642),
             "out": int(total * 0.0042), "req": int(total / 2.5e6)}
 
@@ -717,13 +759,13 @@ def usage_history_day(day, part=1.0):
 def usage_history_days(n):
     """GET /api/v1/usage/days (#9480): the last n days in the mock's zone, oldest first, the last today (so far)."""
     import datetime
-    now = time.localtime()
+    at = usage_now()
+    now = time.localtime(at)
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
-    part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
     days = []
     for i in range(n - 1, -1, -1):
         d = today - datetime.timedelta(days=i)
-        days.append({"date": d.isoformat(), **usage_history_day(d, part if i == 0 else 1.0)})
+        days.append({"date": d.isoformat(), **(usage_today_so_far(at) if i == 0 else usage_history_day(d))})
     return {"zone": time.strftime("%Z") or "UTC", "days": days, "stored": True}
 
 
@@ -731,16 +773,17 @@ def usage_history_hours(n):
     """GET /api/v1/usage/hours (#9480): the last n days by the hour, each machine's share, the total."""
     import datetime
     import math
-    now = time.time()
+    now = usage_now()
     lt = time.localtime(now)
     midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)) - (n - 1) * 86400
     hours, total = [], {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
+    shift = usage_clock_shift(now)
     t = int(midnight)
     while t <= now:
         l = time.localtime(t)
         day = datetime.date(l.tm_year, l.tm_mon, l.tm_mday)
-        row = usage_history_hour(t)
-        hours.append({"t": t, "date": day.isoformat(), "hour": l.tm_hour, **row})
+        row = usage_hour_so_far(t, now)
+        hours.append({"t": t + shift, "date": day.isoformat(), "hour": l.tm_hour, **row})
         for k in total:
             total[k] += row[k]
         t += 3600
@@ -755,7 +798,7 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True, **({"pace": pace} if (pace := usage_pace(now)) else {})}
+            "stored": True, **({"pace": pace} if USAGE_PACE and (pace := usage_pace(now)) else {})}
 
 
 def usage_history_hour(t):
@@ -789,8 +832,8 @@ def usage_pace(now):
             after += v * (1 - part)
     if before + after == 0:
         return None
-    today = sum(tot(usage_history_hour(int(midnight) + hr * 3600)) * min(1.0, max(0.0, (into - hr * 3600) / 3600)) for hr in range(24))
-    return {"today": int(today), "usual_by_now": int(before / 7), "usual_day": int((before + after) / 7),
+    today = tot(usage_today_so_far(now))  # the days' and the hours' today too
+    return {"today": today, "usual_by_now": int(before / 7), "usual_day": int((before + after) / 7),
             "projected": int(today + after / 7), "days": 7, "usual_hours": [int(v / 7) for v in usual]}
 
 
@@ -815,10 +858,11 @@ MOCK_PROJECTS = [  # key, kind, group, name, host, share of a day, computers
 def mock_project_days():
     """The last 7 days (oldest first) of the calendar: (date, tokens), today so far."""
     import datetime
-    now = time.localtime()
+    at = usage_now()
+    now = time.localtime(at)
     today = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
-    part = (now.tm_hour * 3600 + now.tm_min * 60) / 86400
-    return [(today - datetime.timedelta(days=i), usage_history_day(today - datetime.timedelta(days=i), part if i == 0 else 1.0))
+    return [(today - datetime.timedelta(days=i),
+             usage_today_so_far(at) if i == 0 else usage_history_day(today - datetime.timedelta(days=i)))
             for i in range(6, -1, -1)]
 
 
@@ -15277,7 +15321,7 @@ LAUNCHERS = [
     # its codex is from its last list (stale).
     {"name": "codex", "source": "zshrc", "model": "默认", "machines": ["server", "studio"], "rc_files": ["~/.bashrc", "~/.zshrc"], "stale": ["studio"]},
     {"name": "cc_bash", "source": "zshrc", "base_url": "https://relay.example.net", "model": "example-pro", "machines": ["server"], "rc_files": ["~/.bashrc"]},
-    # Plain claude on every machine that has it (GET /api/v1/launchers, server/internal/assistant/models_launchers_list.go builtinClaude).
+    # Plain claude on every machine that has it (GET /api/v1/launchers, server/internal/assistant/models/models_launchers_list.go builtinClaude).
     {"name": "claude", "source": "builtin", "machines": ["server", "macbook", "studio"], "stale": ["studio"],
      "versions": {"server": "2.1.200", "macbook": "2.1.206", "studio": "2.1.190"}},
 ]
@@ -15435,7 +15479,7 @@ if MOCK_PROVIDERS:
         return _features_without_providers() + ["launcher_auto_name", "launcher_import_parse", "launcher_auth_auto", "launcher_import_link"]
 
 
-# The hub's names for providers it names itself (server/internal/assistant/models_presets.go): the slug rule, the
+# The hub's names for providers it names itself (server/internal/assistant/models/models_presets.go): the slug rule, the
 # names its routes keep, -2, -3… while taken.
 RESERVED_LAUNCHER_NAMES = ("claude", "presets", "test", "discover", "import", "health")
 
@@ -16258,7 +16302,7 @@ def parse_route(h, body):
 # POST /api/v1/launchers/catalog (#4975): the hub's built-in model catalog for ids typed by hand, read from the file the
 # hub embeds. Exact rows only (the hub also lets an unlisted newer generation inherit; the mock does not).
 MODEL_CATALOG_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "server", "internal", "assistant",
-                                  "models_catalog.json")
+                                  "models", "models_catalog.json")
 _MODEL_CATALOG = {}
 
 
@@ -25061,6 +25105,8 @@ PLUGINS = {
 import volc_mock  # noqa: E402  MOCK_VOLC: the built-in Volcengine speech extension (docs/extensions/volcengine-speech.md)
 if volc_mock.ENABLED:
     PLUGINS[volc_mock.EXT] = volc_mock.plugin(_RUNS)
+    if os.environ.get("MOCK_VOICE") == "setup" and "voice" in PLUGINS:  # no realtime service yet: the calls offer shows (#23457)
+        PLUGINS["voice"].update(status="needs_setup", needs_setup=["实时语音服务的地址和 Key"])
 PLUGINS["example-gateway"] = {
     "id": "example-gateway", "name": "Example 网关面板", "kind": "ui", "status": "running", "version": "1.0.0", "source": "installed",
     "enabled": True, "description": "在启动器页上显示 Example 网关的余额、Key 和用量。", "contributes": {"ui": ["home", "panel", "usage", "today", "gpu", "notes"]},
@@ -25739,15 +25785,25 @@ def _widget_view(family):
 
 def speech_setup_route(handler, p, method, req):
     """MOCK_VOLC: the hub's speech setup (#23457) and its meetings button (volc_mock.py)."""
+    global VOICE_MODE
     pl = PLUGINS.get(volc_mock.EXT)
-    calls = any(x.get("kind") == "voice" and x.get("enabled") and x.get("status") == "running" for x in PLUGINS.values())
+    # The voice extension (voice_mock.py) takes calls unless MOCK_VOICE says it needs setting up or is off.
+    calls = VOICE_MODE not in ("setup", "off")
+    voice = {"enabled": calls}
     if p == "/api/v1/extensions/-/speech-setup/meetings" and method == "POST" and pl is not None:
         failed = volc_mock.setup_meetings(pl, ASSISTANT_CONFIG, str(req.get("key") or ""))
         if failed:
             handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+    elif p == "/api/v1/extensions/-/speech-setup/calls" and method == "POST" and pl is not None:
+        failed = volc_mock.setup_calls(pl, voice, str(req.get("key") or ""))
+        if failed:
+            handler.send_json({"error": failed[0], "code": failed[1]}, 400); return True
+        VOICE_MODE, calls = "", True  # running on the Volcengine key now
+        if "voice" in PLUGINS:
+            PLUGINS["voice"].update(status="running", needs_setup=None)
     elif p != "/api/v1/extensions/-/speech-setup" or method != "GET":
         handler.send_json({"error": "not found", "code": "not_found"}, 404); return True
-    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls)); return True
+    handler.send_json(volc_mock.speech_setup(pl, ASSISTANT_CONFIG, transcription_ready(), calls, voice)); return True
 
 
 def system_route(handler, p, req):
@@ -33883,7 +33939,7 @@ if MODEL_FALLBACK:
 # cost), or on Haiku 5.5, which the catalog has no price for (unpriced: "… tokens" and the tooltip). Its run of work
 # folds, so fold_work sums those items' usage into fold.usage. The main conversation's last exchange ran on the same
 # models: "≈ $…" (1, multi with each model's share), nothing at all on Haiku (unpriced). A cost needs the catalog's
-# cache_write prices (server/internal/assistant/models_catalog.json); without them a turn that wrote to the cache
+# cache_write prices (server/internal/assistant/models/models_catalog.json); without them a turn that wrote to the cache
 # shows its tokens.
 MOCK_TURN_USAGE = os.environ.get("MOCK_TURN_USAGE", "")
 TURN_USAGE = "a1f3c2d4-0000-4000-8000-000000005426"

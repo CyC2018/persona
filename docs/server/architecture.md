@@ -705,12 +705,22 @@ Code that moves takes its lines along. A change that moves a package's files wit
 `python3 scripts/test/name_freezes.py moves`: from git's renames of `.go` files under `server/` since its merge base
 with `origin/main`, it puts the packages a frozen one's files went to in `undeclared.txt` in its place, renames the
 moved imports in `legacy_edges.txt`, and sets the counts of the packages files moved between to their counts now,
-provided their total has not risen; a waiting allowance of a package that is gone goes to the package most of its
-files went to. With a base, the packages files moved between are held together: their total no higher than at the
-merge base, their lines' room no more than it was, and a name the merge base's lists lack passes only as one a move
-carried. A move that also adds a record
-therefore still fails. The failures of a moved package whose lines were not carried name the command, and a legacy
-core that moves is renamed in `legacyCores` in the same change.
+provided their total has not risen beyond what the move carried (below); a waiting allowance of a package that is
+gone goes to the package most of its files went to. With a base, the packages files moved between are held
+together: their total no higher than at the merge base, their lines' room no more than it was, and a name the merge
+base's lists lack passes only as one a move carried. A record a move exports is carried too, since code that leaves a
+package must export what the package still uses (#23574): a struct type one of those packages declared with an
+unexported name or no exported field that another declares now as a record, named alike (`Foo` for `foo`, its fields
+renamed or not) or, in a file git renamed, with the same fields, while no copy stays (the type under its name, a
+function's with its fields, or one the moved file keeps under another name). The records a move unexports the same way
+take as many off, so the total rises by the move's net exports only and gives no room for a new record: any other
+record fails, named as new, unless the change removes as many (a removal makes room, as it always did). The merge
+gate holds the group to the same carry (#23961): `scripts/ci/changed_ratchets.py`, run by `scripts/hooks/merge-pr.sh`
+from its own clone, has that clone's archguard (`TestDomainCarry`, the same `domainrules` code) count the moved
+packages' files at the base and as the merge leaves them; their record lines may rise by what the moves carried, their
+count may not pass the base's and that, and they take no new allowance, so a change cannot relax the check with its
+own code. The failures of a moved package whose lines were not carried name the command, and a legacy core that moves
+is renamed in `legacyCores` in the same change.
 
 The day the rules landed, the open PRs' additions to the record and named-primitive counts became allowances,
 `<key> <rule> <Type> #PR ...`, each naming the type a PR adds. An allowance adds one to its count's limit only while
@@ -1332,7 +1342,7 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
-  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `pageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
+  - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `views.PageToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the knowledge-history module's `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
 - **Pending names**: `python3 scripts/test/name_freezes.py pending` lists the names that open PRs add, read from their
@@ -1362,11 +1372,15 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   language and the user's time zone, the hub's hello, a device or app call, the sessions and devices, publishing an
   event, a push, the run context, logging, the web base), and `platform.Store`, the store interface the root once
   declared itself. The root's `platform_host.go` forwards each one from `*Service`, so a component's `Host` interface
-  embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. Its testkit,
-  `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and log lines it recorded), so
-  a component's tests need no fake of the root package. The root keeps `type Store = platform.Store` in
-  `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a type a component needs is named
-  from its own package.
+  embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. The root's adapter for a
+  component's `Host` (`knowledgeHost` in `knowledge_wire.go`) holds the `*Service` in a field `s` and as its
+  `platform.Base`, and its other methods call `h.s`. It does not embed `*Service`, which would make the compiler write
+  it a wrapper for each of the Service's thousands of methods: about 13,700 symbols per adapter (#23973). Only
+  `closedTasksHost` (`tasks_close.go`) still embeds it, as part of the task cluster, which is left as it is (#19908).
+  The platform's testkit, `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and
+  log lines it recorded), so a component's tests need no fake of the root package. The root keeps
+  `type Store = platform.Store` in `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a
+  type a component needs is named from its own package.
 - **The first component** is `assistant/knowledge` (#22547): the knowledge base, 27 files moved out of the root with
   the codemod `server/scripts/assistant_extract` (a `report`, `host` and `rewrite` mode over `go/types`; its doc
   comment says how to replay a move). The root builds it with `knowledge.New(host, options)` (`newKnowledge` in
@@ -1385,6 +1399,76 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `TestComponentTestEntriesOnlyShrink` and `TestComponentTestEntriesAreNotCalledInProduction` hold them the same way:
   the knowledge base's `Request`, `Event`, `RPCRequest` and `End` (#22702), which go once the root's tests ask the
   kernel (`Registry.Answer`, `Event`, `Stopped`) or move into the component.
+- **The models component** is `assistant/models` (#23574): the model configuration and profiles, the launchers and
+  their health, fit and repair, the execution channels and declarations, key rotation and the launch catalog, moved
+  with the same codemod (`server/scripts/assistant_extract/models.map` has the replay command). Its state (the model
+  configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
+  the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
+  builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
+  The root's integration tests of these clusters stay in the root while they build a `Service`; the hooks they seed and
+  read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its `hooks.go`. The 147
+  tests of those clusters that need no root production code are internal tests of the component, so a change to it
+  runs them without compiling the root package; the key rotation's take their own database (`dbtest`) in the
+  component's own `TestMain`.
+- **The views component** is `assistant/views` (#23800): the conversation cards (the view tools, their stored cards
+  and the feed snapshot's memo, the card actions and their delivery, the inline views a reply carries), the pages
+  (Dashboards: the page tool, their drawing, events, taps, alerts, Overview cards, history and refresh) and the
+  timeline's highlights and importance judge, moved with the same codemod
+  (`server/scripts/assistant_extract/views.map` has the replay command). Its state (the pages' events, taps and
+  refreshes, the card notifications and memo, the card actions waiting for their conversation, the inline views'
+  books, the importance judge's workers) is the component's; the root reaches it through `s.viewsComp()`
+  (`views_wire.go`, with its `Host`; `Service.views` is the managed rulebooks' copies). The root keeps the pages'
+  routines (`pages_routine.go`), which are the schedule's, and answers what the views ask of its settings, fleet, task
+  plans and conversation history in `views_wire.go`, so the views name none of the root's types. Two neighbours in the
+  `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who answers
+  an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors) and the information
+  categories (`info_*.go`, the exit and privacy policy that 29 other root source files ask; the views ask it only for a
+  failure's wording, through their `Host`). With the card routing, the codemod's report gives the component's `Host` 128
+  of the Service's methods instead of 53, with the root's relay messages, tasks, to-dos and A2A tasks in their
+  signatures, and three methods the card files declare on the root's relay message would first have to become functions.
+  The root's integration tests of the views stay in the root while they build a `Service`, reading the views' state
+  through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
+  fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
+  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
+- **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
+  the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
+  failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
+  codemod (`server/scripts/assistant_extract/schedule.map` has the replay command): 26 of its issue's list, and
+  `schedule_cas.go`, which the preparation split from `state_cas.go`. Its state (the schedule, the delayed waits'
+  recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks and the turn poll tests set) is
+  the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it on
+  first use like `s.models()`. Its `Host` hands it two sibling components whole, `Models()` and `Knowledge()`, so it is
+  the one component that imports others (`assistant/models`, `assistant/knowledge`): it calls 30 of the models' methods
+  (a task's model record, launchers and tiers) and holds the models' lock (`LockModels`) around a task's model edit, as
+  it did before the move, and asks the knowledge base for its `Dir` and `Get`. What the scheduler reads of the rest of
+  the root stays there behind the `Host`: the linked to-do's own reads (`schedule_todo_evidence.go`), the direction
+  to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
+  root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
+  compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
+  `today.go`), the north-star readout (`north_star.go`) and the health files (`health.go`, `health_tell.go`,
+  `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the schedule or
+  answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with the
+  numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration tests
+  seed and read the schedule's state through its `hooks.go`; its tests that need no root production code are internal
+  tests of the component.
+- **The availability component** is `assistant/availability` (#24055): the owner's wait for an assistant
+  conversation's reply, what its rounds are spent on, how long system messages wait in its queue, who answers the
+  cards, and what supervision costs per accepted task, two files moved with the same codemod
+  (`server/scripts/assistant_extract/availability.map` has the replay command). Its state (the conversations an input
+  was noted for, the inputs, the owner's messages still without a reply and the ids of those seen sent) is the
+  component's; the root reaches it through `s.availability()` (`availability_wire.go`, with its `Host`), which makes
+  it on first use like `s.schedule()`. What the metrics read of the rest of the root stays there behind the `Host`:
+  the acceptance book's answered task cards, the open to-dos, the conversations with system messages waiting, the
+  window's work events and the machine a conversation runs on. The rounds the manager saw stay in the root too
+  (`availBook`, `availRound`), with the four methods the component reaches them through, because
+  `supervise_background_test.go` seeds a round through the `Service` and reads its source back and #19908's lane owns
+  that file; the same reason keeps five one-line forwarders in `availability_wire.go` (`availStartedBy` and the
+  constants `roundEvent`, `roundOther`, `askByOwner`, `taskReviewedEvent`) and the answered task cards' shim
+  `acceptedAsk` / `availabilityAsks` (`supervise_withdraw_needs_user_test.go` reads the cards by those names). All of
+  them go once those files can name the component, and with them the two comments there that still give the old paths
+  (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
+  while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
+  code (the availability and the supervision read over a window of work events) are the component's own.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

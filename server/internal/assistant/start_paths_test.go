@@ -41,6 +41,12 @@ var startWrappers = map[string]string{
 	"launchAppConversation": "an app's new conversation start (start.go), called by startRoutes, executeInteractiveTurn and deliverQueuedInboxHandoff",
 	// The single unified resolved launch executor (launch_catalog.go): every dispatch entry resolves via launch.Resolve and executes through it.
 	"startResolved": "unified resolved launch executor (launch_catalog.go), called by dispatch entry points",
+	// startResolved with only the custody's origin (start_host.go, #23574), which the models component reaches as
+	// Host.StartResolvedFrom: its caller, the launcher repair, is the entry.
+	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
+	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
+	// component reaches as Host.StartTaskConversation: its caller, runTaskTracked, is the entry.
+	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskTracked",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
@@ -76,11 +82,11 @@ var startOptOuts = map[string]string{
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
 	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
-	"runTaskTracked":            "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them",
+	"runTaskTracked":            "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
 	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
-	"startRepairAgent":          "a launcher repair Agent: the launcher health checks follow it (launcher_repair.go)",
+	"StartRepairAgent":          "a launcher repair Agent: the launcher health checks follow it (models/launcher_repair.go)",
 	"a2aLaunch":                 "the persisted A2A task follows its Agent and returns questions, failures and results to the session that started it",
 	"StartHandoffGuest":         "a proxy reply's one-tool guest: the lark module's handoff book follows it and ends it on post, decline or expiry (modules/lark/handoff.go)",
 	"StartGroupGuest":           "a group teammate's isolated guest: the lark module's guest book follows it, ends an unanswered turn and starts the next question in a fresh session (modules/lark/guest.go)",
@@ -93,8 +99,7 @@ var startOptOuts = map[string]string{
 var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
 
 func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
-	funcs := parsePackageFuncs(t, ".")
-	entries := startEntries(funcs)
+	funcs, entries := startPaths(t)
 	var missing []string
 	for _, name := range entries {
 		if _, ok := supervisedStarts[name]; ok {
@@ -128,6 +133,29 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 			t.Errorf("startOptOuts lists %s, which starts nothing any more: take it off", name)
 		}
 	}
+}
+
+// startPaths are the functions of the root and of the components that start on their own: the models (internal/
+// assistant/models, which starts the launcher repair Agent on a node itself, #23574) and the schedule (internal/
+// assistant/schedule, whose task runs open their conversations through its Host, #23799), and the start entries among
+// them. A start entry of a component must have a name the root has not, so each list names one function.
+func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
+	t.Helper()
+	funcs := parsePackageFuncs(t, ".")
+	entries := startEntries(funcs)
+	for _, dir := range []string{"models", "schedule"} {
+		component := parsePackageFuncs(t, dir)
+		for _, name := range startEntries(component) {
+			if f, ok := funcs[name]; ok {
+				t.Fatalf("%s starts an Agent in %s and the root has a function of that name (%s): rename one", name,
+					component[name].file, f.file)
+			}
+			funcs[name] = component[name]
+			entries = append(entries, name)
+		}
+	}
+	sort.Strings(entries)
+	return funcs, entries
 }
 
 // pkgFunc is a function of the package as parsed: its file, the names it calls (the Service's methods, s.x; a local
@@ -184,6 +212,12 @@ func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 					case *ast.SelectorExpr: // the Service's own methods only (s.start, not a timer's or a process's)
 						if recv, ok := fn.X.(*ast.Ident); ok && recv.Name == "s" {
 							f.calls[fn.Sel.Name] = true
+						}
+						// A component starts through its Host (c.host.StartResolvedFrom): the Host method only
+						// forwards to the root function of that name, so the call counts as that one (#23574).
+						if sel, ok := fn.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "host" {
+							f.calls[fn.Sel.Name] = true
+							f.calls[strings.ToLower(fn.Sel.Name[:1])+fn.Sel.Name[1:]] = true
 						}
 					}
 				case *ast.Ident:

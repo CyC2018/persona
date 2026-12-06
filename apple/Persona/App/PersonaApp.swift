@@ -350,6 +350,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case "messages", "feishu": AppModel.shared.selectedTab = MessagesPreference.shared.shows ? .messages : .assistant
         default: break
         }
+        #if os(iOS)
+        // `-openMeetingsPage YES`: the Meetings page in front (with `-openSpeechSetup YES|key`, the hub's speech setup over it).
+        if d.bool(forKey: "openMeetingsPage") { MeetingRecorder.openRecordings() }
+        #endif
         // "machine/session", or "group|machine/session" for another group.
         if let open = d.string(forKey: "openSession") {
             // `-openFromDoneNotice YES`: as a tap on its "Done" notification (lands on the latest answer).
@@ -654,6 +658,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let decision = NotificationActions.decision(action: action, info: info) // Take Recommendation on a decision's push
         #if os(iOS)
         let pushedRecording = MeetingTalk.recordingID(info) // a meeting's minutes (#3862 phase 6)
+        // End on a meeting's reminder (#22604): the meeting it is about ends (here, or through the hub).
+        let endMeeting = MeetingGuardPush.endRequest(category: response.notification.request.content.categoryIdentifier,
+                                                     action: action, info: info)
+        let endMeetingRouting = endMeeting == nil ? [:] : MeetingGuardPush.routing(info) // its hub, as Sendable strings
         #endif
         let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
@@ -696,6 +704,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     done()
                     return
                 }
+                #if os(iOS)
+                if let endMeeting {
+                    let group = AppModel.shared.pushGroup(endMeetingRouting)
+                    AppDelegate.inBackground("meeting-reminder-end", done: done) { await MeetingGuardPush.end(endMeeting, group: group) }
+                    return
+                }
+                #endif
                 // The group the push came from (docs/protocol/multi-hub.md「Push and notifications」): its hub settles the button, its session opens.
                 let key = ref.flatMap(Self.sessionKey)
                 if let key, let reply = NotificationActions.replyText(action: action, text: text) {

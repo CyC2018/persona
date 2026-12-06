@@ -276,6 +276,11 @@ func (s *Service) directionsSoon() {
 	time.AfterFunc(directionsSettle, f)
 }
 
+// directionMachineNow is the computer hosting conversation id, by the settings as they are (directionMachine).
+func (s *Service) directionMachineNow(ctx context.Context, id string) string {
+	return s.directionMachine(ctx, s.settings(ctx), id)
+}
+
 // directionMachine is the authoritative computer hosting conversation id: the main conversation's
 // routed machine, the background supervisor's machine, the persisted direction record's machine for a
 // conversation-backed direction, else the computer listing id as an assistant conversation, else cfg.MachineID.
@@ -643,4 +648,55 @@ func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
 		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
 	})
 	return list, nil
+}
+
+// conversationMachine is where conversation sid runs: machine when the app named one, the main conversation's
+// machine for the main one, else the computer that lists it as the assistant's, else its persisted direction
+// machine when offline, else the assistant's own.
+func (s *Service) conversationMachine(ctx context.Context, sid, machine string) string {
+	if machine != "" {
+		return machine
+	}
+	cfg := s.settings(ctx)
+	if sid == "" {
+		return cfg.MachineID
+	}
+	if cfg.Main != "" && cfg.Main == sid {
+		return cfg.mainRouteMachine()
+	}
+	if s.devs != nil {
+		for _, m := range s.fleetMachines() {
+			if sess, ok := s.devs.Session(m.ID, sid); ok && (m.isAssistant(sess) || sess.LogicalPlaceholder && sess.Assistant) {
+				return m.ID
+			}
+		}
+	} else {
+		if cfg.MachineID != "" {
+			if sess, ok := s.session(ctx, cfg.MachineID, sid); ok && sess.Assistant {
+				return cfg.MachineID
+			}
+		}
+		for _, d := range s.devices(ctx) {
+			if d.ID == "" || d.ID == cfg.MachineID {
+				continue
+			}
+			if sess, ok := s.session(ctx, d.ID, sid); ok && sess.Assistant {
+				return d.ID
+			}
+		}
+	}
+	if d := s.directionOf(sid); d != nil && d.Outside == nil && d.MachineID != "" {
+		return d.MachineID
+	}
+	if m := s.originMachine(ctx, sid); m != "" {
+		if _, ok := s.device(ctx, m); ok {
+			return m
+		}
+	}
+	if m := s.titleMachine(ctx, sid); m != "" {
+		if _, ok := s.device(ctx, m); ok {
+			return m
+		}
+	}
+	return cfg.MachineID
 }

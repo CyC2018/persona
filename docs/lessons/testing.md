@@ -194,7 +194,7 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - A snapshot observer must not own a prepared approval's lifecycle (#13303). `askOnPhone` replays connection snapshots and withdraws observers when they disappear. If it reattaches an unanswered prepared card through `awaitPrepared`, cancelling that observer takes the shared caller-cancellation path and removes the original card while its tool call is still waiting. Keep every active prepared card out of snapshot waiters, before clarification as well as after it; its original caller and prepared timer own cancellation, expiry and final delivery. A regression that only observes the flaky `pending = 0` outcome is not enough: assert that no observer is created, then clarify and resolve the original card exactly once.
 
-- Shortening a shared input window for one event must not expire another event's admission (#10480). `TestAvailabilityReplyWaitWithoutQueue` set `availInputFor` to 1 ms before starting its supervision round; an `inOrder` delay then expired the supervision input, recorded the round as `other`, and timed out the fixture. Scope the shortened window to the owner message and restore it immediately. Do not lengthen the assertion deadline or change production round attribution for a race the fixture created.
+- Shortening a shared input window for one event must not expire another event's admission (#10480). `TestAvailabilityReplyWaitWithoutQueue` set `availInputFor` (now `availability.AvailInputFor`) to 1 ms before starting its supervision round; an `inOrder` delay then expired the supervision input, recorded the round as `other`, and timed out the fixture. Scope the shortened window to the owner message and restore it immediately. Do not lengthen the assertion deadline or change production round attribution for a race the fixture created.
 
 - Waiting for an asynchronous event needs a threshold, not an exact global count (#10456). `TestReadinessAuthStatusRetry` waited for exactly two auth-status requests, but prefetch and the second readiness read could legitimately start a third first, so the check missed `==2` forever and timed out. Require the second request (`>=2`) and keep the old-node one-request control exact. Do not increase the deadline for a valid extra request.
 
@@ -500,6 +500,24 @@ limit also cut off that log (#8962, fixed by #8968).
   `go test` while editing is fine, but its `ok (cached)` says nothing about the change.
 - A test cannot tell Go's cache about a file outside `server/` or about what a child process read, so a reader of
   `spec/`, `schema/`, `sdk/go/`, `docs/` or client sources stays correct only while it runs uncached.
+
+## A test type that embeds the database or the Service costs every compile of its package (2026-12-06, #24085)
+
+A struct that embeds a type gets a compiler-written wrapper for each method it promotes, for the struct and for its
+pointer, and its package compiles every one, used or not. A store fake `struct{ *db.DB }` that replaces one method adds
+about 1,900 functions; a fixture that embeds the assistant's `*Service` adds about 13,000. In the assistant root
+package's test archive they were 176,516 of its 282,274 functions. Measured there with no build cache for the package,
+each such store fake costs about 0.16 s and 50 MB of its test compile, and the two inbox fixtures that embedded
+`*Service` cost 2.8 s and 1.3 GiB.
+
+- A fake holds what it replaces methods of in a named field (`DB *db.DB`) and declares only those methods.
+  `platformtest.OverrideDB(base, fake)` (`OverrideRepos` for a `*repositorystore.Store`) makes it a store: one type,
+  compiled in `platformtest`, embeds the database and forwards each method it declares to the fake when the fake has
+  it. It panics on a fake method it would not forward; add the forwarding method in
+  `server/internal/assistant/platform/platformtest/override.go`.
+- A fixture or adapter holds the Service in a field (`Service *Service`, or `s` as the components' Host adapters do,
+  #23973) instead of embedding it.
+- `go tool nm` on the package's test archive counts the wrappers by type: a type with thousands of text symbols is one.
 
 ## Running the hosted CI lanes on a Mac (2026-11-09)
 

@@ -84,6 +84,7 @@ export function createPiHost(deps, options = {}) {
 
   const rt = createRuntime({
     listSessions,
+    listHistory,
     items,
     cursor: async (id) => view(id).then((v) => ({ to_seq: v.toSeq, history: v.history })),
     image,
@@ -233,6 +234,50 @@ export function createPiHost(deps, options = {}) {
   async function items(params) {
     const v = await view(params.session_id)
     return page(branchItems(v.entries, v.branch), params, { history: v.history, toSeq: v.toSeq })
+  }
+
+  /**
+   * #24036: windowed history over pi's full on-disk catalog. Unlike listSessions this is not bounded by
+   * rt.recent's 7-day / 80-session live window: SessionManager.listAll enumerates every session file, and the
+   * shared rt.history helper applies the request window, ordering and cursor. Real on-disk mtimes are preserved
+   * as updated_at rather than replayed as now(). The current process's live sessions are merged (and their disk
+   * rows excluded by id) so a session not yet reflected in listAll is still history-visible.
+   */
+  async function listHistory(params) {
+    let all = []
+    // #24040 review P3: a failed on-disk enumeration must not be reported as a complete window. The catch
+    // falls back to disk.rows, which is only populated by the listDisk companion's refreshDisk; in the
+    // in-process extension host it stays empty, so the response would otherwise claim complete:true while
+    // older disk sessions are missing. Live process sessions are still merged below.
+    let diskComplete = true
+    try {
+      all = await deps.SessionManager.listAll()
+    } catch (err) {
+      log(`persona: list pi history sessions: ${err.message}`)
+      all = disk.rows
+      diskComplete = false
+    }
+    const liveIds = new Set(live.keys())
+    const rows = all.filter((d) => d?.id && !liveIds.has(d.id)).map((d) => {
+      const mod = modifiedMs(d.modified)
+      const cwd = d.cwd ?? ''
+      return {
+        session_id: d.id,
+        title: d.name || snippet(d.firstMessage ?? '') || basename(cwd || ''),
+        cwd,
+        status: 'offline',
+        updated_at: new Date(mod || Date.now()).toISOString(),
+        rev: mod,
+        space_id: cwd,
+        space_name: basename(cwd || ''),
+      }
+    })
+    for (const s of live.values()) {
+      if (s.ctx) rows.push(liveRow(s))
+    }
+    // listAll is the complete on-disk catalog on the success path (the SDK pages it); on the fallback path
+    // diskComplete is false so the node/hub treat the window as incomplete and can retry across sources.
+    return rt.history(rows, params, { complete: diskComplete })
   }
 
   function splitItemID(itemID) {
@@ -797,7 +842,7 @@ export function createPiHost(deps, options = {}) {
       async execute(toolCallId, params, signal, _onUpdate, ctx) {
         const s = track(ctx)
         const options = (params.options ?? []).filter((o) => typeof o === 'string' && o.trim())
-        const result = (text, answer, images = []) => ({ content: [{ type: 'text', text }, ...images],
+        const result = (text, answer, images = []) => ({ content: [{ type: 'text', text }, ...(Array.isArray(images) ? images : [])],
           details: { question: params.question, options, answer: answer ?? null } })
         if (signal?.aborted) return result('The question was withdrawn: the user stopped this turn.')
         const done = new AbortController() // takes back whatever still asks once there is an outcome
@@ -806,7 +851,7 @@ export function createPiHost(deps, options = {}) {
         const stop = () => settle({ stopped: true })
         signal?.addEventListener('abort', stop, { once: true })
         const asking = {
-          answer: (text, images = []) => settle({ answer: text, images }),
+          answer: (text, images = []) => settle({ answer: text, images: Array.isArray(images) ? images : [] }),
           withdraw: stop,
         }
         s.asking = asking

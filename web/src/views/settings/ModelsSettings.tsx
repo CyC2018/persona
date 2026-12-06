@@ -15,6 +15,7 @@ import { ModelConfiguration } from "./ModelConfiguration";
 import { ModelGroups } from "./ModelGroups";
 import { availableModelsPages, shownModelsPage, type ModelsPage } from "./models-pages";
 import { RuntimesCard } from "./RuntimesCard";
+import { TocHiddenContext } from "./SettingsToc";
 
 const corePageLabel = (p: ModelsPage): string =>
   p === "connections" ? t("execution.models_page_connections")
@@ -74,7 +75,9 @@ export function ModelsSettings({ requested, onPage, manager, providers, purpose,
       case "connections":
         return <>
           <section id="settings-providers" className="scroll-mt-4">{providers}</section>
-          <section id="settings-execution-channels" className="scroll-mt-4"><ExecutionChannelsCard /></section>
+          <section id="settings-execution-channels" className="scroll-mt-4">
+            <ExecutionChannelsCard catalog={catalog.loading || catalog.error ? undefined : catalog.catalog} />
+          </section>
           {/* how the model picker groups these providers' models: an advanced item, folded (principle 2) */}
           <section id="settings-model-groups" className="scroll-mt-4"><ModelGroups /></section>
         </>;
@@ -119,7 +122,9 @@ export function ModelsSettings({ requested, onPage, manager, providers, purpose,
       {/* No SettingsChapter here: the page control is this tab's outline, and a kept page's chapters would list
           what is not on screen. */}
       {pages.filter((p) => drawn.includes(p)).map((p) => (
-        <div key={p} data-models-panel={p} hidden={p !== page}>{content(p)}</div>
+        <TocHiddenContext.Provider key={p} value={p !== page}>
+          <div data-models-panel={p} hidden={p !== page}>{content(p)}</div>
+        </TocHiddenContext.Provider>
       ))}
     </div>
   );

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -133,7 +134,7 @@ func admissionLoadSide(v *float64, fallback admissionSide) admissionSide {
 
 func admissionLoadText(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
-// admissionSwapSide is the swap line; like percentOr, a value outside (0, 100] is not the setting's own.
+// admissionSwapSide is the swap line; like admissionline.PercentOr, a value outside (0, 100] is not the setting's own.
 func admissionSwapSide(v *float64, fallback admissionSide) admissionSide {
 	if v != nil && *v > 0 && *v <= 100 {
 		return admissionOwn(admissionSwapText(*v))
@@ -156,7 +157,7 @@ type admissionLines struct {
 	runtimeBusyWait        admissionSide
 	machines               map[string]MachineAdmission
 	byDirection, byProject map[string]int
-	groups                 map[string]LauncherGroup // by trimmed name
+	groups                 map[string]models.LauncherGroup // by trimmed name
 	hubMachine             string
 	lang                   i18n.Lang
 }
@@ -179,7 +180,7 @@ func resolveAdmissionLines(l i18n.Lang, cfg AdmissionSettings, hubMachine string
 		machines:    cfg.Machines,
 		byDirection: cfg.DirectionCapByDirection,
 		byProject:   cfg.DirectionCapByProject,
-		groups:      map[string]LauncherGroup{},
+		groups:      map[string]models.LauncherGroup{},
 		hubMachine:  hubMachine,
 		lang:        l,
 	}

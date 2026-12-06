@@ -24,8 +24,8 @@ older version can still use.
 | `web/` | [Hub](../../server/internal/hub/web.go) | Yes | Yes | Active Web override for the installed Hub. A web deploy also leaves the previous build's hashed assets in it, listed by `.assets-own` ([web-swap.sh](../../scripts/deploy/web-swap.sh)). |
 | `hub.json` | [Hub](../../server/internal/hub/config.go) | Yes | Yes | Hub configuration and credentials used by database and settings migrations. |
 | `secret.key` | [Hub](../../server/internal/hub/secretkey.go) | Yes | Yes | Encryption key for secrets in the Hub database dump. |
-| `secret.key.prev` | [Manager key rotation](../../server/internal/assistant/keyrotate.go) | Yes | Yes | Fallback keys still needed to open secrets during rotation. |
-| `secret.key.next-*` | [Manager key rotation](../../server/internal/assistant/keyrotate.go) | Yes | Yes | Staged key material needed to recover an unfinished key rotation. |
+| `secret.key.prev` | [Manager key rotation](../../server/internal/assistant/models/keyrotate.go) | Yes | Yes | Fallback keys still needed to open secrets during rotation. |
+| `secret.key.next-*` | [Manager key rotation](../../server/internal/assistant/models/keyrotate.go) | Yes | Yes | Staged key material needed to recover an unfinished key rotation. |
 | `tls/` | [Hub](../../server/internal/hub/tlscert.go) | Yes | Yes | Hub TLS identity and trust material used by paired clients. |
 | `docker/db-password` | [Container installer](../../deploy/docker/personad.sh) | Yes | Yes | Password for the managed Postgres cluster, kept with its Hub configuration. |
 | `hub.machines_kept/` | [Hub and legacy restore tooling](../../server/internal/operations/backup/files.go) | Yes | Yes | Retained machine ownership files on older installs. Current ownership is in Postgres. |
@@ -133,6 +133,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `node-signing.json` | [Node signing](../../server/internal/nodesign/nodesign.go) | No | No | Local Node signing preferences belong to that computer. |
 | `node-spool.jsonl*` | [Node delivery](../../server/internal/node/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
 | `owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
+| `hub-capabilities.json` | [Node MCP negotiation](../../server/internal/node/hub_capability_snapshot.go) | No | No | Last confirmed hub feature snapshot (`persona_contracts_v1`) used only to seed a replacement Node's startup `mcp.json` write across a SIGHUP/deploy restart, so the shared file does not briefly revert to the dual namespace. Refreshed by every `node.configure`; missing or corrupt files fail safe to the legacy dual policy and the file can be deleted. |
 | `node-plugins/` | [Node extension host](../../server/internal/node/plugins.go) | No | No | Node-side extension programs and local data belong to the computer. |
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |
 | `health-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Another Manager's private health workspace on the Node. |

@@ -161,8 +161,9 @@ type Setting struct {
 	// Check reads a proposed value: the value to store, nil for JSON null (back to the default), or an error that
 	// tells the model what is allowed.
 	Check func(proposed json.RawMessage) (json.RawMessage, error)
-	// Describe is a value in force (Value's) on one line, for the before / after approval card.
-	Describe func(value json.RawMessage) string
+	// Describe is a value in force (Value's) on one line, for the before / after approval card, in lang: the language
+	// the card is shown in, an i18n code (en, zh-Hans, ja). A module words it through its Host's Prompts().Translate.
+	Describe func(value json.RawMessage, lang string) string
 }
 
 // ScheduleFacts is a module's part in the facts a scheduled routine with facts on opens with (the briefing). The core
@@ -270,5 +271,8 @@ func ExtensionModules() []ExtensionModule {
 		{ID: "volc", Contributions: []string{"transcription/volc", "speech/volc"}},
 		// Only the call contribution: switching meeting transcription off (transcription/gpt-live) keeps voice calls.
 		{ID: "voice", Contributions: []string{"voice/voice"}},
+		// #16271: the Messages connector of the official imessage package (connectors/imessage); the node's built-in
+		// Messages reader follows this flag once the package takes the id over.
+		{ID: "imessage", Contributions: []string{"connectors/imessage"}},
 	}
 }

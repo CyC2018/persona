@@ -48,6 +48,9 @@ type Hello struct {
 	// Pins are the pinned spaces / agents (the hub's settings pins) of the manager's own machines only (as
 	// fleet.pins); nil from an older hub or while the hub cannot read them (fleet.pins brings them later).
 	Pins *Pins `json:"pins,omitempty"`
+	// DeletedSessions are the hub's session deletion notes (settings sessions.deleted) of the manager's own
+	// machines only (as fleet.deleted_sessions, #21216); nil from an older hub or while the hub cannot read them.
+	DeletedSessions *DeletedSessions `json:"deleted_sessions,omitempty"`
 	// LegacyConfig is what of the hub's hub.json the hello carried before config.own (managerconf.HelloSections:
 	// owner, notes, Agents, kb, ai, a card's wait, the inbox's models and AI twin machine), raw. Only in the handshake's
 	// answer to a built-in manager the hub did not start (its hello's deploy is not "child"), which takes them over into
@@ -76,6 +79,48 @@ type Hello struct {
 	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
 	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
 	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
+	// PushGrading carries the effective and owner-only base rules a manager needs for local notifications to reach
+	// the same verdict as notify_user. Nil from an older hub or while push grading is off for the manager.
+	PushGrading *PushGradingSnapshot `json:"push_grading,omitempty"`
+}
+
+// PushGradingSnapshot is the per-manager push grading configuration for local notification decisions. Base excludes
+// extension layers so an active owner attention mode cannot be weakened; Effective is the configuration delivery uses.
+type PushGradingSnapshot struct {
+	Effective PushGradingEffective `json:"effective"`
+	Base      PushGradingEffective `json:"base"`
+}
+
+// PushGradingAction is the configured delivery action for one urgency level.
+type PushGradingAction string
+
+const (
+	PushGradingActionPush    PushGradingAction = "push"
+	PushGradingActionHold    PushGradingAction = "hold"
+	PushGradingActionSilence PushGradingAction = "silence"
+)
+
+// PushGradingActions is the effective action for each urgency level.
+type PushGradingActions struct {
+	P0 PushGradingAction `json:"P0"`
+	P1 PushGradingAction `json:"P1"`
+	P2 PushGradingAction `json:"P2"`
+}
+
+// PushGradingNotifyUser is the effective level derivation for notify_user and its local phone equivalent.
+type PushGradingNotifyUser struct {
+	Main      string `json:"main"`
+	Others    string `json:"others"`
+	OthersMax string `json:"others_max,omitempty"`
+}
+
+// PushGradingEffective is the part of the hub's resolved configuration needed to agree on a local notification.
+// By records whether notify_user level fields are defaults or explicit owner/extension overrides.
+type PushGradingEffective struct {
+	Enabled    bool                  `json:"enabled"`
+	Actions    PushGradingActions    `json:"actions"`
+	NotifyUser PushGradingNotifyUser `json:"notify_user"`
+	By         map[string]string     `json:"by,omitempty"`
 }
 
 // PushGradingCards is the effective cards section of the hub's push grading configuration, delivered per manager
@@ -573,7 +618,7 @@ type SessionView struct {
 	// Direction: the conversation is (or was) a leader, one direction of the owner's work (assistant/directions.go,
 	// #3484); nil for any other.
 	Direction *proto.Direction `json:"direction,omitempty"`
-	// ModelPick: what the user set the conversation to run on (assistant/model_pick.go, #5033); nil follows the default.
+	// ModelPick: what the user set the conversation to run on (assistant/models/model_pick.go, #5033); nil follows the default.
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -83,12 +84,13 @@ type taskReviewArgs struct {
 	Checks                []ReviewCheck `json:"checks"`
 	Note                  string        `json:"note"`
 	// The conclusion card's (conclusion.go): accepted's outcome (done, or cannot be done), its one sentence of why and
-	// its one link; needs_user's concise first-screen headline, optional collapsible evidence_detail, and recommended option.
+	// its deliverable links; needs_user's concise first-screen headline, optional collapsible evidence_detail, and recommended option.
 	Outcome        string          `json:"outcome"`
 	Headline       string          `json:"headline"`
 	Reason         string          `json:"reason"`
 	EvidenceDetail string          `json:"evidence_detail"`
 	VisualEvidence *visualEvidence `json:"visual_evidence"`
+	Links          []visualLink    `json:"links"`
 	Link           string          `json:"link"`
 	Recommend      string          `json:"recommend"`
 	// needs_user's deadline and whether its recommendation can be undone (#3127, decision_deadline.go).
@@ -139,6 +141,12 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 	var a taskReviewArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return taskReviewCall{}, fmt.Errorf("arguments: %v", err)
+	}
+	if len(a.Links) > 0 {
+		a.Links = normalizedCardLinks(a.Link, a.Links)
+	}
+	if a.Link == "" && len(a.Links) > 0 {
+		a.Link = a.Links[0].URL
 	}
 	a.Note = strings.TrimSpace(a.Note)
 	a.ReworkKind = strings.TrimSpace(a.ReworkKind)
@@ -222,7 +230,7 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return taskReviewCall{}, fmt.Errorf("until, waiting_on and evidence apply to parked only")
 	}
-	deadline, err := parseDeadline(a.Deadline, now)
+	deadline, err := askround.ParseDeadline(a.Deadline, now)
 	switch {
 	case err != nil:
 		return taskReviewCall{}, err
@@ -360,8 +368,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	closesTask := verdict == reviewCancelled || verdict == reviewAccepted && !a.UserCheck
 	var exempt taskCloseExempt
 	if closesTask {
-		// A cancellation by the supervising conversation is not held by an open page alone (taskCloseExempt.viewers).
-		exempt.viewers = verdict == reviewCancelled && !background
+		// A passive page can stay open indefinitely. The supervising conversation can close the task while
+		// the page stays open. Unfinished work and recent owner messages still hold the close.
+		exempt.viewers = (verdict == reviewCancelled || verdict == reviewAccepted) && !background
 		if activityErr := s.taskCloseActivityErrorExcept(ctx, t, time.Now(), exempt); activityErr != nil {
 			if verdict == reviewCancelled && !background {
 				exempt.untouched = s.untouchedDispatch(ctx, t)
@@ -377,7 +386,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	restartUserCheck := t.Supervision.state(t) == reviewUserCheck && !closesTask && verdict != reviewAccepted
-	conclusion := conclusionInput{Outcome: cmp.Or(a.Outcome, outcomeDone), Reason: a.Reason, Link: a.Link, Note: note, Checks: checks}
+	conclusion := conclusionInput{Outcome: cmp.Or(a.Outcome, outcomeDone), Reason: a.Reason, Link: a.Link, Links: a.Links, Note: note, Checks: checks}
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
 	var delivery *reviewDelivery
@@ -665,7 +674,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					park.Count, park.waitReading = waitReading.Count, waitReading
 				}
 			}
-			r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
+			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, WithdrewNeedsUser: withdraw}
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
@@ -1492,7 +1501,7 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 		if _, ok := s.device(ctx, c.MachineID); !ok {
 			return "", errors.New("its machine is offline")
 		}
-		return s.resumeStoppedTaskAgent(ctx, t, c, text)
+		return s.resumeStoppedTaskAgent(ctx, t, c, text, "")
 	}
 	return s.sendTaskInputTo(ctx, t, c, text, wait, event, beforeSend)
 }
@@ -1574,7 +1583,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 
 // resumeStoppedTaskAgent resumes only an explicit rework of a recorded herdr leader task. The ordinary guarded
 // resume path supplies context compaction, stop provenance, the task workspace, and the resume note on the card.
-func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Session, text string) (string, error) {
+func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Session, text, clientMsgID string) (string, error) {
 	am, ok := s.device(ctx, c.MachineID)
 	if !ok {
 		return "", errors.New("its machine is offline")
@@ -1583,7 +1592,14 @@ func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t Todo, c proto.Se
 	if err := s.resumeAllowed(ctx, t.Origin, am, c, "rework of this task", nil, reviewer); err != nil {
 		return "", err
 	}
-	return s.resumeAndSend(ctx, t.Origin, am, c, map[string]any{"text": text}, "rework of this task", text, "", nil)
+	// Thread the deterministic idempotency key through session.start when the caller has one (the sentinel recovery
+	// passes its stable sentinel-recovery:<todo>:<episode>:<attempt> id, matching resumeStoppedPlaceholderTarget).
+	// A rework-triggered resume has no such key and keeps the historical params shape (#19627 ARK R9 P2).
+	params := map[string]any{"text": text}
+	if clientMsgID != "" {
+		params["client_msg_id"] = clientMsgID
+	}
+	return s.resumeAndSend(ctx, t.Origin, am, c, params, "rework of this task", text, "", nil)
 }
 
 // ownerWaitError refuses accepting task id while its latest stretch of work stopped on a decision only the owner can

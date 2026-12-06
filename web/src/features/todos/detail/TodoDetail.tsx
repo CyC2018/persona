@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { TodoDirectionPicker } from "../../../components/TodoDirectionPicker";
 import { TodoParentPicker } from "../../../components/TodoParentPicker";
 import { t } from "../../../i18n";
@@ -7,6 +7,7 @@ import { useFeed } from "../../../lib/feed";
 import { retryKey, retryTask } from "../../../lib/feed-actions";
 import { activityOf, ago, clock, shortPath, tabLabel } from "../../../lib/format";
 import { openFromPage } from "../../../lib/handoff";
+import { subscribeTodoDetailLayout, todoDetailLayout } from "../../../lib/labs";
 import { lazyPage } from "../../../lib/lazy-page";
 import { defaultManager, MANAGER_HEADER, sameManager } from "../../../lib/manager-choice";
 import { plainMarkdown } from "../../../lib/plain-markdown";
@@ -23,7 +24,7 @@ import { eligibleParentTargets, type ReorganizeDirectionOption, type TodoReorgan
 import { repoCountOf } from "../../../lib/todo-slim-row";
 import { stepsWords } from "../../../lib/todo-steps";
 import { boundThread, todoThreadsOn } from "../../../lib/todo-thread";
-import { openMergePRs, triage, type TriageSection } from "../../../lib/todo-triage";
+import { checksAsOpen, openMergePRs, triage, type TriageSection } from "../../../lib/todo-triage";
 import { todoLook, waitOf } from "../../../lib/todo-wait-reason";
 import {
   isAutoDone,
@@ -74,6 +75,8 @@ import { HeldForBriefing } from "./HeldForBriefing";
 import { TodoCategoryEditor } from "../categories/TodoCategoryEditor";
 import type { TodoCategoryCatalog } from "../categories/useTodoCategorySettings";
 import { TodoDetailActions } from "./TodoDetailActions";
+import { TodoDetailAgentList } from "./TodoDetailAgentList";
+import { TodoDetailNotes } from "./TodoDetailNotes";
 import { DetailAuditDisclosure, ResponsibleSection, ThreadSection } from "./TodoDetailAudit";
 import { TodoAddPRBlockerForm, TodoDetailFocusBanner } from "./TodoDetailFocusBanner";
 import { TodoDetailHierarchy, useTodoDetailHierarchy } from "./TodoDetailHierarchy";
@@ -114,6 +117,7 @@ export function TodoDetail({
   todosV2,
   section,
   allTodos = [],
+  sectionOf,
   parentTodo,
   childTodos = [],
   effectiveDirection,
@@ -150,6 +154,7 @@ export function TodoDetail({
   todosV2?: boolean;
   section?: TriageSection;
   allTodos?: readonly Todo[];
+  sectionOf?: ReadonlyMap<string, TriageSection>;
   parentTodo?: Todo;
   childTodos?: readonly Todo[];
   effectiveDirection?: EffectiveDirection;
@@ -159,6 +164,7 @@ export function TodoDetail({
   onUnseen?: (id: string) => void;
   mergeTrainBadge?: MergeTrainTodoBadge;
 }) {
+  const detailLayout = useSyncExternalStore(subscribeTodoDetailLayout, todoDetailLayout);
   const fieldKey = JSON.stringify([owner, todo.manager, todo.id]);
   const saveField = async (field: "title" | "notes", value: string) => {
     const saved = await updateTodo(todo.id, { [field]: value }, todo.manager);
@@ -189,7 +195,7 @@ export function TodoDetail({
   }, [title.value, todosV2]);
   useLayoutEffect(() => {
     const el = notesRef.current;
-    if (!el || todosV2 !== true) return;
+    if (!el || todosV2 !== true || detailLayout) return;
     const minPx = 68;
     const maxPx = 268;
     el.style.height = "auto";
@@ -198,7 +204,12 @@ export function TodoDetail({
       el.style.height = `${Math.min(Math.max(measured, minPx), maxPx)}px`;
       el.style.overflowY = measured > maxPx ? "auto" : "hidden";
     }
-  }, [notes.value, todosV2]);
+  }, [notes.value, todosV2, detailLayout]);
+  const [projectFor, setProjectFor] = useState<string>();
+  const openProject = () => setProjectFor(fieldKey);
+  const projectMenuItem: MenuItem = {
+    key: "project", label: t("todos.project_label"), icon: "folder", onSelect: openProject,
+  };
   const menu = useMenu();
   const allSessions = useAgentSessions();
   const spacesSupported = useStore((s) => s.spacesSupported);
@@ -367,11 +378,11 @@ export function TodoDetail({
     const openList: Todo[] = [];
     const doneList: Todo[] = [];
     for (const child of childTodos) {
-      if (child.done_at) doneList.push(child);
-      else openList.push(child);
+      if (checksAsOpen(child, sectionOf?.get(child.id))) openList.push(child);
+      else doneList.push(child);
     }
     return { openChildren: openList, doneChildren: doneList };
-  }, [childTodos]);
+  }, [childTodos, sectionOf]);
   const doneChildCount = doneChildren.length;
   const workGoalActions = useMemo(
     () => (isWorkGoalV2 ? resolveWorkGoalActions(todo, lookup, childTodos) : undefined),
@@ -581,7 +592,7 @@ export function TodoDetail({
         <span data-testid="todo-detail-status">{steps?.label ?? statusLabel}</span>
       </span>,
     );
-    if (activeAgents.length > 0) {
+    if (!detailLayout && activeAgents.length > 0) {
       v2MetaItems.push(
         <span key="agents">{t("todos.agent_count", { count: activeAgents.length })}</span>,
       );
@@ -606,7 +617,7 @@ export function TodoDetail({
     if (steps?.after) {
       v2MetaItems.push(<span key="steps-after" data-testid="todo-detail-steps">{steps.after}</span>);
     }
-    v2MetaItems.push(<span key="created">{t("todos.created_at", { time: clock(todo.created_at) })}</span>);
+    if (!detailLayout) v2MetaItems.push(<span key="created">{t("todos.created_at", { time: clock(todo.created_at) })}</span>);
   }
   const hasFocusBanner =
     todosV2 === true &&
@@ -893,7 +904,7 @@ export function TodoDetail({
                   <span aria-hidden>·</span>
                 </>
               )}
-              <span>{t("todos.created_at", { time: clock(todo.created_at) })}</span>
+              {!detailLayout && <span>{t("todos.created_at", { time: clock(todo.created_at) })}</span>}
             </div>
           </div>
           <IconButton icon="more" label={t("todos.more_options")} onClick={menu.open} active={Boolean(menu.anchor)} />
@@ -903,6 +914,7 @@ export function TodoDetail({
               onClose={menu.close}
               align="right"
               items={[
+                ...(detailLayout ? [projectMenuItem] : []),
                 {
                   key: "delete",
                   label: t("todos.delete_menu"),
@@ -914,6 +926,16 @@ export function TodoDetail({
             />
           )}
         </div>
+      )}
+
+      {detailLayout && (
+        <TodoPlanEditor
+          key={`${fieldKey}:plan`}
+          todo={todo}
+          todosV2={todosV2}
+          owner={owner}
+          propertyStrip={{ projectOpen: projectFor === fieldKey, closeProject: () => setProjectFor(undefined) }}
+        />
       )}
 
       {/* Meta Line (the classic page's is under its title) */}
@@ -1032,18 +1054,46 @@ export function TodoDetail({
       )}
       {!hasFocusBanner && prBlockerFormNode}
 
-      {/* Authority action first, then the bounded factual canvas; both stay ahead of long-form notes. */}
-      {todosV2 === true && (
+      {detailLayout && activeAgents.length > 0 && (
+        <TodoDetailAgentList
+          key={`${fieldKey}:agents`}
+          agents={activeAgents}
+          lookup={lookup}
+          interactions={interactions}
+          onUnlink={(agent) => void unlinkAgent(agent)}
+        />
+      )}
+
+      {detailLayout && (
+        <TodoDetailNotes
+          key={`${fieldKey}:notes`}
+          notes={notes}
+          label={t(classifyTodoDetailTemplate(todo) === "work_goal" ? "todos.detail_instructions" : "todos.detail_notes")}
+          preview={todo.notes_preview ?? ""}
+          ready={notesReady}
+          loading={detailLoading}
+          failed={detailFailed}
+          onRetry={onRetryDetail}
+        />
+      )}
+
+      {/* The stable detail places the journey before notes; the trial gives instructions the first reading position. */}
+      {(todosV2 === true || detailLayout) && (
         <Suspense fallback={null}>
-          <TodoJourneyView key={`${todo.manager ?? ""}:${todo.id}`} todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} personal={isPersonalV2} />
+          <TodoJourneyView
+            key={`${fieldKey}:journey`}
+            todoId={todo.id}
+            manager={todo.manager}
+            updatedAt={todo.updated_at}
+            personal={detailLayout ? classifyTodoDetailTemplate(todo) === "personal" : isPersonalV2}
+            compact={detailLayout}
+            hasAgentList={detailLayout && activeAgents.length > 0}
+          />
         </Suspense>
       )}
 
-      {/* Long-form notes follow the authority area and bounded visual canvas. */}
-      {todosV2 === true && notesBlock}
-
-      {/* Due date, reminder, priority (#1683) */}
-      <TodoPlanEditor todo={todo} todosV2={todosV2} owner={owner} />
+      {!detailLayout && todosV2 === true && notesBlock}
+      {!detailLayout && <TodoPlanEditor todo={todo} todosV2={todosV2} owner={owner} />}
       {/* The brief its work is held to (#3822): who asked and in what words above the criteria; the scope changes
           and who worked on it under them. */}
       {todo.brief?.id && (
@@ -1053,7 +1103,7 @@ export function TodoDetail({
       )}
       {todosV2 !== true && todo.wait != null && <div className="mt-2 select-text"><TaskWaitInfo todo={todo} expanded /></div>}
       {reviewState(todo) !== "user_check" && (
-        <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} hideWaitInfo={todosV2 === true} />
+        <ReviewChecklist todo={todo} lookup={lookup} compact={todosV2 === true} hideWaitInfo={todosV2 === true} wrapHeader={detailLayout} />
       )}
       {todo.brief?.id && (
         <Suspense fallback={null}>
@@ -1074,7 +1124,7 @@ export function TodoDetail({
       {todo.origin && (todosV2 === true ? (hasLinkedAgents && <TaskCompletionCheck todo={todo} compact />) : <TaskCompletionCheck todo={todo} />)}
 
       {/* Notes / Description (legacy placement preserved when todos_v2 is off) */}
-      {todosV2 !== true && notesBlock}
+      {!detailLayout && todosV2 !== true && notesBlock}
 
       <TodoImages todo={todo} owner={owner} />
 
@@ -1201,7 +1251,7 @@ export function TodoDetail({
         </div>
       )}
 
-      {todosV2 !== true && !agentsShown && (
+      {!detailLayout && todosV2 !== true && !agentsShown && (
         <DetailAddChip
           row={chipRow}
           order={ADD_CHIP_ORDER.agent}
@@ -1214,8 +1264,9 @@ export function TodoDetail({
 
       {/* Current Agents: omitted on v2 personal todos when 0, and on v1 while none was linked (its chip above);
           no flex-1 blank void under todos_v2 */}
-      {agentsShown && (
-        <div className={todosV2 === true ? "mt-6" : "mt-6 flex-1"} data-testid="todo-current-agents">
+      {(!detailLayout && agentsShown || (detailLayout && todosV2 !== true && releasedAgents.length > 0)) && (
+        <div className={todosV2 === true ? "mt-6" : "mt-6 flex-1"} data-testid={detailLayout ? undefined : "todo-current-agents"}>
+          {!detailLayout && <>
           <div className="mb-2 text-[11.5px] font-medium tracking-[0.04em] text-ink-3">
             {t("todos.agents_section", { count: activeAgents.length })}
           </div>
@@ -1354,6 +1405,8 @@ export function TodoDetail({
               })}
             </div>
           )}
+
+          </>}
 
           {/* Legacy Released Agents (Participated) when todos_v2 is off */}
           {todosV2 !== true && releasedAgents.length > 0 && (
@@ -1529,7 +1582,8 @@ export function TodoDetail({
           onToggleDone={onToggleDone}
           completeLabel={completeLabel}
           menu={menu}
-          v2MenuItems={v2MenuItems}
+          v2MenuItems={detailLayout ? [...v2MenuItems.slice(0, -1), projectMenuItem, ...v2MenuItems.slice(-1)] : v2MenuItems}
+          agentsInDetail={detailLayout && activeAgents.length > 0}
         />
         <div className="flex flex-1 flex-col px-5 pt-4 pb-6 @min-[36rem]:px-7">
           {detailBody}

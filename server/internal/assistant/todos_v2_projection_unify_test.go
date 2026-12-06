@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,7 +19,7 @@ func timePtr(t time.Time) *time.Time { return &t }
 func setProjectionUnifySettings(t *testing.T, s *Service, todosV2 bool, pendingSLA, canWaitSLA *int) {
 	t.Helper()
 	setSettings(t, s, func(cfg *Settings) {
-		cfg.TodosV2 = boolPtr(todosV2)
+		cfg.TodosV2 = models.BoolPtr(todosV2)
 		cfg.TodosV2PendingReviewSLAHours = pendingSLA
 		cfg.TodosV2CanWaitSLAHours = canWaitSLA
 	})
@@ -55,7 +56,7 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	e.s.todos.todos[agedReviewID].Supervision.UpdatedAt = agedSince
 	e.s.todos.mu.Unlock()
 
-	// 2. Task in pending_review for 4h (< 12h custom SLA): stays working, NOT needs_you or review.
+	// 2. Task in pending_review for 4h (< 12h custom SLA): review, as the board files it (#23982), NOT needs_you yet.
 	freshReviewID := e.leaderTask("Fresh pending review", "conv_lead_a")
 	e.worked(freshReviewID)
 	freshSince := now.Add(-4 * time.Hour)
@@ -105,8 +106,8 @@ func TestTodosV2ProjectionUnifyDirectionTree(t *testing.T) {
 	if stateByID[agedReviewID] != treeNeedsYou {
 		t.Fatalf("aged pending_review (>12h SLA): want %q, got %q (all=%v)", treeNeedsYou, stateByID[agedReviewID], stateByID)
 	}
-	if stateByID[freshReviewID] != treeWorking {
-		t.Fatalf("fresh pending_review (<12h SLA): want %q, got %q (all=%v)", treeWorking, stateByID[freshReviewID], stateByID)
+	if stateByID[freshReviewID] != treeReview {
+		t.Fatalf("fresh pending_review (<12h SLA): want %q, got %q (all=%v)", treeReview, stateByID[freshReviewID], stateByID)
 	}
 	if stateByID[blockedID] != treeWorking {
 		t.Fatalf("active-blocked idle task must not be marked stuck: want %q, got %q (all=%v)", treeWorking, stateByID[blockedID], stateByID)
@@ -258,12 +259,12 @@ func TestTodosV2ProjectionUnifyLeaderReports(t *testing.T) {
 func TestTodosV2ProjectionUnifyTasksSnapshot(t *testing.T) {
 	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	cfgV2 := Settings{
-		TodosV2:                      boolPtr(true),
+		TodosV2:                      models.BoolPtr(true),
 		TodosV2PendingReviewSLAHours: intPtr(12),
 		TodosV2CanWaitSLAHours:       intPtr(24),
 	}
 	cfgLegacy := Settings{
-		TodosV2:                      boolPtr(false),
+		TodosV2:                      models.BoolPtr(false),
 		TodosV2PendingReviewSLAHours: intPtr(12),
 		TodosV2CanWaitSLAHours:       intPtr(24),
 	}
@@ -411,7 +412,7 @@ func TestTodosV2TasksSnapshotUsesProjectedCanWait(t *testing.T) {
 	}
 	for _, v2 := range []bool{true, false} {
 		setSettings(t, s, func(v *Settings) {
-			v.TodosV2 = boolPtr(v2)
+			v.TodosV2 = models.BoolPtr(v2)
 			v.TodosV2CanWaitSLAHours = intPtr(24)
 		})
 		var order []string

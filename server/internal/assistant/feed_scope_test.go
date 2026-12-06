@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/healthhost"
@@ -134,7 +136,7 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 
 		words := []string{providerSection, told, summary, scopeReport, scopeAsk, scopeAnswer, formAnswer, clinicDraft, hidden, "Chart the readings",
 			health, "Sort the sleep diary", "plan_hidden", "plan_in_space", "ix_sleep", "A private task's launcher changed"}
-		for _, q := range []string{"", "?paginate=1"} {
+		for _, q := range []string{"", "?paginate=1", "?plans=ref"} {
 			path := "/api/v1/assistant/conversations/conv1/feed" + q
 			device := e.must("GET", path, "").Body.Bytes()
 			for _, w := range append(slices.Clone(words), shown, renew, notice, "plan_shown", "routine_morning", `"today"`) {
@@ -156,9 +158,15 @@ func TestConversationFeedToAnExtension(t *testing.T) {
 				t.Errorf("%s: the message card about the to-do it is shown is gone: %s", path, w.Body)
 			}
 			var out struct {
+				Items     []FeedItem `json:"items"`
 				TaskCards []TaskCard `json:"task_cards"`
 			}
 			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			if q == "?plans=ref" && !slices.ContainsFunc(out.Items, func(item FeedItem) bool {
+				return item.Kind == feedPlan && item.Ref == "plan_shown" && len(item.Body) == 0
+			}) {
+				t.Errorf("%s: extension should see the visible plan by reference: %s", path, w.Body)
+			}
 			cards := map[string]bool{}
 			for _, c := range out.TaskCards {
 				cards[c.TodoID] = true
@@ -241,7 +249,7 @@ func TestFeedPlanRefreshChecksStoredVisibilityBeforeProjection(t *testing.T) {
 	if moved, err := e.s.movePlan(ctx, plan, planOpen); err != nil || !moved {
 		t.Fatalf("update plan: %v %v", moved, err)
 	}
-	for _, query := range []string{"", "?paginate=1"} {
+	for _, query := range []string{"", "?paginate=1", "?plans=ref", "?paginate=1&plans=ref"} {
 		path := "/api/v1/assistant/conversations/conv1/feed" + query
 		device := e.must("GET", path, "").Body.Bytes()
 		if !bytes.Contains(device, []byte(item.ID)) || bytes.Contains(device, []byte("Check the private diary")) {
@@ -309,7 +317,7 @@ func TestFeedOfNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.
 	})
 }
 
-// #12216 item 16: an extension's feed of a visible conversation keeps non-health feedView items
+// #12216 item 16: an extension's feed of a visible conversation keeps non-health views.FeedView items
 // aligned with its views, view_actions and view_blocks snapshot, while omitting empty-ref and
 // health-prefixed view items/views/view_actions defensively. A health conversation's feed stays 404.
 func TestConversationFeedViewsToAnExtension(t *testing.T) {
@@ -352,7 +360,7 @@ func TestConversationFeedViewsToAnExtension(t *testing.T) {
 		{"conv1", "", map[string]any{"view": map[string]any{"title": "Missing ref view"}}},
 		{"h0", healthChatID, map[string]any{"view": map[string]any{"id": healthChatID, "title": "Sleep review"}}},
 	} {
-		if _, err := e.s.appendFeedAt(ctx, entry.conv, feedView, entry.ref, entry.body, at); err != nil {
+		if _, err := e.s.appendFeedAt(ctx, entry.conv, views.FeedView, entry.ref, entry.body, at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -379,7 +387,7 @@ func TestConversationFeedViewsToAnExtension(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 				t.Fatalf("%s (%s): unmarshal: %v", path, role, err)
 			}
-			if !slices.ContainsFunc(out.Items, func(it FeedItem) bool { return it.Kind == feedView && it.Ref == shownViewID }) {
+			if !slices.ContainsFunc(out.Items, func(it FeedItem) bool { return it.Kind == views.FeedView && it.Ref == shownViewID }) {
 				t.Errorf("%s (%s): missing %s feedView item: %+v", path, role, shownViewID, out.Items)
 			}
 			if _, ok := out.Views[shownViewID]; !ok {
@@ -494,14 +502,14 @@ func TestConversationFeedDigestsFilteredForExtension(t *testing.T) {
 	e.s.fleet.mu.Unlock()
 
 	// Seed scheduled routines: one on visible conv1, one on hidden health h0.
-	sc := e.s.loadSchedule(ctx)
-	sc.mu.Lock()
-	sc.tasks = []Task{
+	sc := e.s.schedule().LoadSchedule(ctx)
+	sc.Mu.Lock()
+	sc.Tasks = []schedule.Task{
 		{ID: "routine_shown", Title: "Morning digest", SessionID: "conv1"},
 		{ID: "routine_health", Title: "Health check-in", SessionID: "h0"},
 	}
-	sc.loaded = true
-	sc.mu.Unlock()
+	sc.Loaded = true
+	sc.Mu.Unlock()
 
 	e.s.later.mu.Lock()
 	e.s.later.loaded = true

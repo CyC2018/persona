@@ -26,7 +26,17 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
-type assemblyStore struct{ *platformtest.MemStore }
+type assemblyStore struct {
+	*platformtest.MemStore
+	freshnessSignals []db.TodoFreshnessSignal
+	freshnessErr     error
+	freshnessReads   int
+}
+
+func (s *assemblyStore) ListTodoFreshnessSignals(context.Context, string, int) ([]db.TodoFreshnessSignal, error) {
+	s.freshnessReads++
+	return append([]db.TodoFreshnessSignal(nil), s.freshnessSignals...), s.freshnessErr
+}
 
 func (*assemblyStore) FeedConversations(_ context.Context, refs, _ []string) (map[string][]string, error) {
 	out := make(map[string][]string, len(refs))
@@ -94,6 +104,60 @@ func TestTodoJourneyHTTPAssemblyStoreless(t *testing.T) {
 	}
 	if strings.Contains(res.Body.String(), `"summary"`) {
 		t.Fatalf("journey summary field leaked: %s", res.Body)
+	}
+}
+
+func TestTodoJourneyHTTPFreshnessRoleAndSidecarDegradation(t *testing.T) {
+	ctx := context.Background()
+	settings := &assemblyStore{MemStore: &platformtest.MemStore{}}
+	enabled := true
+	mustAssembly(t, settings.PutSetting(ctx, "assistant", assistant.Settings{TodosV2: &enabled}))
+	service := assistant.New(assistant.Options{Hub: assemblyHub{}, Store: func() assistant.Store { return settings }, Modules: []modapi.Module{},
+		Logf: func(string, ...any) {}})
+	created := httptest.NewRecorder()
+	service.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/v1/todos", strings.NewReader(`{"title":"Freshness boundary"}`)))
+	if created.Code != http.StatusOK {
+		t.Fatalf("POST todo = %d: %s", created.Code, created.Body)
+	}
+	var write struct {
+		Todo struct {
+			ID string `json:"id"`
+		} `json:"todo"`
+	}
+	mustAssembly(t, json.Unmarshal(created.Body.Bytes(), &write))
+	observed := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	request := func(role string) (*httptest.ResponseRecorder, assistantwire.TodoJourney) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+write.Todo.ID+"/journey", nil)
+		req.Header.Set(assistant.RoleHeader, role)
+		res := httptest.NewRecorder()
+		service.ServeHTTP(res, req)
+		var out assistantwire.TodoJourney
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		return res, out
+	}
+	emptyRes, empty := request("full")
+	if emptyRes.Code != http.StatusOK || empty.FreshnessSignals == nil || len(empty.FreshnessSignals) != 0 ||
+		!strings.Contains(emptyRes.Body.String(), `"freshness_signals":[]`) || settings.freshnessReads != 1 {
+		t.Fatalf("full no-source journey = %d %s, sidecar reads %d", emptyRes.Code, emptyRes.Body, settings.freshnessReads)
+	}
+	settings.freshnessSignals = []db.TodoFreshnessSignal{{TodoID: write.Todo.ID, SourceKind: db.TodoFreshnessSourcePRStatus,
+		SourceRef: "https://example.test/pr/1", Summary: "PR advanced", ObservedAt: observed, MaterialChangedAt: observed}}
+	fullRes, full := request("full")
+	if fullRes.Code != http.StatusOK || len(full.FreshnessSignals) != 1 || settings.freshnessReads != 2 {
+		t.Fatalf("full journey = %d %+v, sidecar reads %d", fullRes.Code, full, settings.freshnessReads)
+	}
+	scopedRes, scoped := request("scoped")
+	if scopedRes.Code != http.StatusOK || scoped.TodoID != full.TodoID || scoped.Count != full.Count ||
+		scoped.NextAction.Action != full.NextAction.Action || len(scoped.FreshnessSignals) != 0 ||
+		strings.Contains(scopedRes.Body.String(), `"freshness_signals"`) || settings.freshnessReads != 2 {
+		t.Fatalf("scoped journey leaked freshness or lost facts = %d %s, sidecar reads %d", scopedRes.Code, scopedRes.Body, settings.freshnessReads)
+	}
+	settings.freshnessErr = errors.New("freshness sidecar unavailable")
+	degradedRes, degraded := request("full")
+	if degradedRes.Code != http.StatusOK || degraded.TodoID != full.TodoID || degraded.Count != full.Count ||
+		degraded.NextAction.Action != full.NextAction.Action || len(degraded.FreshnessSignals) != 0 ||
+		strings.Contains(degradedRes.Body.String(), `"freshness_signals"`) || settings.freshnessReads != 3 {
+		t.Fatalf("sidecar failure degraded facts instead of omitting freshness = %d %s, sidecar reads %d", degradedRes.Code, degradedRes.Body, settings.freshnessReads)
 	}
 }
 
@@ -166,7 +230,10 @@ func TestTodoJourneyHTTPAssembly(t *testing.T) {
 	enabled := true
 	mustAssembly(t, database.PutSetting(ctx, "assistant", assistant.Settings{Main: "journey-main", MachineID: "journey-machine", TodosV2: &enabled}))
 	store := repositorystore.New(database)
-	service := assistant.New(assistant.Options{Hub: assemblyHub{}, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	hub := assemblyHub{sessions: map[string][]proto.Session{"journey-machine": {
+		{SessionID: "journey-session", State: proto.StateWorking, Status: proto.StatusWorking},
+	}}}
+	service := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	if !slices.Contains(service.Routes(), assistantwire.RouteTodoJourney) || !slices.Contains(assistantwire.Routes, assistantwire.RouteTodoJourney) {
 		t.Fatal("journey route is not registered through assistant.New and assistantwire.Routes")
 	}
@@ -216,7 +283,7 @@ func TestTodoJourneyHTTPAssembly(t *testing.T) {
 		!got.Lifecycle.LastReviewedAt.Equal(reviewed) || !got.Lifecycle.ReviewAt.Equal(nextReview) || !got.Lifecycle.ExpiresAt.Equal(expires) {
 		t.Fatalf("db lifecycle columns did not reach the contract: %+v", got.Lifecycle)
 	}
-	if got.Progress.Runs.Total != 1 || got.Progress.Runs.Active != 1 || got.NextAction.Action != assistantwire.TodoJourneyActionMonitorRunning {
+	if got.Progress.Runs.Total != 1 || got.Progress.Runs.Active != 1 || got.Progress.Runs.Unreleased != 1 || got.NextAction.Action != assistantwire.TodoJourneyActionMonitorRunning {
 		t.Fatalf("run projection/action = %+v / %+v", got.Progress.Runs, got.NextAction)
 	}
 	codes := map[assistantwire.TodoJourneyEventCode]bool{}

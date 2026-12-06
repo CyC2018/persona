@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -37,6 +38,10 @@ type TaskPort interface {
 	FleetReady() bool
 	FeishuPushesOn(ctx context.Context) bool
 	BoardRows(ctx context.Context, lang, web string, now time.Time) []BriefBoardRow
+	// OverviewDigest reads the server-owned ranked projection without an HTTP self-call.
+	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
+	// FeishuCardChartsEnabled controls native charts only; table/text fallbacks remain available.
+	FeishuCardChartsEnabled(ctx context.Context) bool
 	AskCopy(todoID, lang string) (BriefAsk, bool)
 	TodayFinished(ctx context.Context, since time.Time, loc *time.Location) []BriefDone
 	TodayFailures(ctx context.Context, since time.Time, loc *time.Location) ([]BriefFailure, int)
@@ -340,6 +345,7 @@ type BriefBoardRow struct {
 
 // BriefAsk is the briefing's read-only view of an acceptance ask for a to-do.
 type BriefAsk struct {
+	Links         []proto.TodoCardLink
 	Changed       string
 	Conclusion    bool
 	Outcome       string
@@ -566,6 +572,9 @@ type BriefSnapshot struct {
 	Day               *BriefDay
 	Setup             *BriefSetup
 	Captures          []string
+	// Overview is the server-owned read-only digest for the card renderer; nil when unavailable.
+	Overview       *assistantwire.OverviewDigest
+	OverviewCharts bool
 }
 
 // BriefRun is one retained routine snapshot, kept until its turn is mirrored and pushed.
@@ -677,7 +686,8 @@ type BriefBodyRow struct {
 	MachineID string    `json:"machine_id,omitempty"`
 	SessionID string    `json:"session_id,omitempty"`
 
-	EvidenceLink string `json:"evidence_link,omitempty"`
+	EvidenceLink string               `json:"evidence_link,omitempty"`
+	Links        []proto.TodoCardLink `json:"links,omitempty"`
 }
 
 // BriefBodyDone is a task closed in the window in a `brief` item.

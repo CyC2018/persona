@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -398,7 +399,7 @@ func channelPushService(t *testing.T, main bool) (*Service, *fakeHub) {
 	}
 	s.chans.mu.Unlock()
 	if !main {
-		setTasks(s, Task{ID: "task1", Title: "Status report", RunMachineID: "server", RunSessionID: "s1"})
+		setTasks(s, schedule.Task{ID: "task1", Title: "Status report", RunMachineID: "server", RunSessionID: "s1"})
 	}
 	return s, f
 }
@@ -1581,23 +1582,17 @@ func (r *nudgeRig) askWithoutCard(s *Service, ix proto.Interaction) {
 }
 
 // serviceWithLarkOff is a manager whose `modules` setting switched the lark module off; in a build without it (-tags
-// persona_without_lark, persona_core_only) the module is absent the same way. logs collects what the manager logged.
-func serviceWithLarkOff(t *testing.T) (s *Service, logs func() []string) {
+// persona_without_lark, persona_core_only) the module is absent the same way.
+func serviceWithLarkOff(t *testing.T) *Service {
 	t.Helper()
 	f := newFakeHub()
 	st := &memStore{}
-	var mu sync.Mutex
-	var lines []string
-	s = withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, ModulesOff: []string{"lark"},
-		Logf: func(format string, args ...any) {
-			mu.Lock()
-			defer mu.Unlock()
-			lines = append(lines, fmt.Sprintf(format, args...))
-		}}))
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, ModulesOff: []string{"lark"},
+		Logf: func(string, ...any) {}}))
 	if !s.larkAbsent() {
 		t.Fatal("the lark module is not absent")
 	}
-	return s, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), lines...) }
+	return s
 }
 
 // feishuPushHub pairs the bot with the pushes switch on; the FeishuPost handler enters entered, blocks on release,

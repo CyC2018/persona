@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,17 +18,18 @@ import (
 // lines it is not a mechanism that is off: it says that the reviews the background supervisor made on the model its
 // purpose (purposeSupervise) is bound to held, and that the provider it runs on has a tier below that one which is
 // not its smallest. It is the block's in everything else: computed from the task_reviewed and todo_reopened rows of
-// availability_supervision.go with no model call, named at most once in setupQuietFor, and never acted on (the
-// binding is the owner's to change in Model Settings).
+// availability/availability_supervision.go with no model call, named at most once in setupQuietFor, and never acted on
+// (the binding is the owner's to change in Model Settings).
 //
 // Only down: nothing here suggests a stronger tier, whatever the numbers.
 const (
-	// setupTierMin is how many settled acceptances (supervisorModel.Settled) the background supervisor must have made
-	// on its current model within setupLookback before its reviews are judged at all.
+	// setupTierMin is how many settled acceptances (the Settled of availability.SummarizeSupervision's ByModel) the
+	// background supervisor must have made on its current model within setupLookback before its reviews are judged at
+	// all.
 	setupTierMin = 20
 	// setupTierReopenedIn: the reviews held when at most one in this many of the settled acceptances was reopened
 	// (reopened over settled at most 5 percent). Never over accepted: an acceptance younger than
-	// supervisionReopenWithin has not had its day to be reopened in.
+	// availability.SupervisionReopenWithin has not had its day to be reopened in.
 	setupTierReopenedIn = 20
 )
 
@@ -42,7 +45,7 @@ const (
 func tierBelow(l proto.ManagedLauncher, current string) (string, bool) {
 	slots := []string{cmp.Or(l.HaikuModel, l.SmallModel), l.SonnetModel, l.OpusModel, l.FableModel}
 	for i := range slots {
-		slots[i], _ = strip1M(slots[i])
+		slots[i], _ = models.Strip1M(slots[i])
 	}
 	if current == "" {
 		return "", false
@@ -73,7 +76,7 @@ func tierBelow(l proto.ManagedLauncher, current string) (string, bool) {
 // the model picker of Model Settings lists it under), else the id itself.
 func tierModelName(l proto.ManagedLauncher, id string) string {
 	for _, m := range l.Models {
-		if got, _ := strip1M(m.ID); got == id && m.Name != "" {
+		if got, _ := models.Strip1M(m.ID); got == id && m.Name != "" {
 			return m.Name
 		}
 	}
@@ -96,12 +99,12 @@ func (s *Service) setupTierOf(ctx context.Context) (supervisorTier, bool) {
 	if !s.backgroundOn(cfg) || cfg.BackgroundSupervisor == "" || cfg.BackgroundSupervisor == cfg.Main {
 		return supervisorTier{}, false
 	}
-	b, err := s.resolveModel(ctx, purposeSupervise)
+	b, err := s.models().ResolveModel(ctx, models.PurposeSupervise)
 	if err != nil {
 		return supervisorTier{}, false
 	}
 	name, managed := strings.CutPrefix(b.Provider, "launcher.")
-	list, known := s.storedLaunchersKnown(ctx)
+	list, known := s.models().StoredLaunchersKnown(ctx)
 	if !managed || !known {
 		return supervisorTier{}, false
 	}
@@ -109,7 +112,7 @@ func (s *Service) setupTierOf(ctx context.Context) (supervisorTier, bool) {
 		if l.Name != name || l.Kind == "api" {
 			continue
 		}
-		current, _ := strip1M(cmp.Or(b.Model, l.Model))
+		current, _ := models.Strip1M(cmp.Or(b.Model, l.Model))
 		lower, ok := tierBelow(l.ManagedLauncher, current)
 		return supervisorTier{model: current, lower: lower,
 			modelName: tierModelName(l.ManagedLauncher, current), lowerName: tierModelName(l.ManagedLauncher, lower)}, ok
@@ -119,25 +122,25 @@ func (s *Service) setupTierOf(ctx context.Context) (supervisorTier, bool) {
 
 // setupTierCount reads, out of events (task_reviewed and todo_reopened since the lookback, oldest first), how the
 // background supervisor's acceptances on model held: n the settled ones, reopened those of them reopened within
-// supervisionReopenWithin, by the one rule of summarizeSupervision. Only the background supervisor's own reviews on
-// exactly that model count (its role and model as the row recorded them, any effort): a review by the main
-// conversation, a leader or a task leader's agent, and one made on another model, says nothing about this binding.
-// A reopen is held against the background supervisor's latest acceptance of the task before it even when another
-// conversation accepted the task in between, which can only make the share higher.
+// availability.SupervisionReopenWithin, by the one rule of availability.SummarizeSupervision. Only the background
+// supervisor's own reviews on exactly that model count (its role and model as the row recorded them, any effort): a
+// review by the main conversation, a leader or a task leader's agent, and one made on another model, says nothing about
+// this binding. A reopen is held against the background supervisor's latest acceptance of the task before it even when
+// another conversation accepted the task in between, which can only make the share higher.
 func setupTierCount(events []db.WorkEvent, model string, since, now time.Time) setupNumber {
 	var own []db.WorkEvent
 	for _, e := range events {
-		if e.Kind == taskReviewedEvent {
+		if e.Kind == availability.TaskReviewedEvent {
 			role, _ := e.Detail["role"].(string)
 			ran, _ := e.Detail["model"].(string)
-			if ran, _ = strip1M(ran); role != supervisorBackground || ran != model {
+			if ran, _ = models.Strip1M(ran); role != availability.SupervisorBackground || ran != model {
 				continue
 			}
 		}
 		own = append(own, e)
 	}
 	c := setupNumber{model: model}
-	for _, m := range summarizeSupervision(since, now, own, time.UTC).ByModel {
+	for _, m := range availability.SummarizeSupervision(since, now, own, time.UTC).ByModel {
 		c.n += m.Settled
 		c.reopened += m.Reopened
 	}

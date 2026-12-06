@@ -4,6 +4,7 @@ package larkcli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -37,7 +38,9 @@ type Connector struct {
 
 	inboxMu            sync.Mutex
 	inboxThings        map[string]connectorwire.InboxThing
+	inboxVisibleThings map[string]connectorwire.InboxThing // previous view while a round has unsaved thread changes
 	inboxSeen          map[string]struct{}
+	inboxSeenOrder     []string // oldest first, with the same keys as inboxSeen
 	inboxTopics        map[string]struct{}
 	inboxAllChats      map[string]struct{}
 	ownerPromiseGroups map[string]struct{}
@@ -51,10 +54,15 @@ type Connector struct {
 	managedInboxVisibilityInvalid  bool
 	// triageRules are the user's triage rules for lark-cli's Inbox items, in their words (options.triage_rules): the
 	// Inbox's triage reads them instead of the global inbox.rules.
+	releaseCardRules  []ReleaseCardRule
 	triageRules       string
 	inboxState        persistedInboxState
 	inboxStateLoaded  bool
 	inboxCollecting   bool
+	inboxPendingMove  bool
+	inboxSavedThings  [sha256.Size]byte
+	inboxSavedState   [sha256.Size]byte
+	inboxLegacyState  *persistedInboxState // fallback until the first separate progress write
 	inboxStore        StateStore
 	inboxPrefer       string
 	gatewayAvailable  func(context.Context) bool

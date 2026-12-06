@@ -53,11 +53,7 @@ var (
 	groupRetryWait   = time.Second      // before an append is tried again (doubling)
 )
 
-// InboxGroup is an event's place: the connector that writes it and the conversation (thread) it is in.
-type InboxGroup struct {
-	Connector string `json:"connector"`
-	Thread    string `json:"thread"`
-}
+type InboxGroup = assistantwire.InboxGroup
 
 // inboxGrouping is the batches being related: one conversation at a time (two batches of one conversation would
 // write the same event's meta over each other), a batch handed again meanwhile is left alone.
@@ -340,7 +336,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 		in.Kind = s.inbox.kindWords(c.ID, t.Kind)
 	}
 	budget := groupOutputBudget(len(t.Group.New), len(events))
-	model := s.purposeModelFor(purposeTriage, "inbox_group")
+	model := s.models().PurposeModelFor(purposeTriage, "inbox_group")
 	retried := false
 	for {
 		in.Left = groupCalls - len(in.Calls)

@@ -94,6 +94,7 @@ DOMAINS = [
     "orca_stopped_mock",  # Orca installed and not running, or incompatible, in the engine rows (#17037), MOCK_ORCA_STOPPED
     "todo_calendar_mock",  # a month of synthetic to-dos around today for calendar screenshots, MOCK_TODO_CALENDAR
     "todo_wait_reasons_mock",  # to-dos waiting for different reasons with the hub's typed `wait` (#16168), MOCK_TODO_WAIT_REASONS
+    "todo_board_mock",  # the todos_v2 board of the mock's to-dos with its due buckets (#19376), MOCK_TODO_BOARD
     "dashboards_mock",  # Dashboards: the -pages places and pages, the `dashboards` switch (#15017), MOCK_DASHBOARDS
     "kb_chat_inbox_mock",  # a chat's Inbox items on its knowledge page and its items' kb_chat (#15356), MOCK_KB_CHAT_INBOX
     "command_input_mock",  # an Antigravity command waiting at a prompt (#14527), MOCK_COMMAND_INPUT
@@ -120,6 +121,7 @@ DOMAINS = [
     "model_groups_mock",  # a gateway's own model IDs for the user's model groups (#21262), MOCK_MODEL_GROUP_RULES (with MOCK_MODEL_PICK)
     "watches_mock",  # Watching for You: list, pause, resume and delete (/api/v1/assistant/watches…, #21594), MOCK_WATCHES
     "usage_models_mock",  # Resources › usage from a hub before By model (#23284), MOCK_USAGE_MODELS=none
+    "usage_today_mock",  # Resources › today's usage: no pace (MOCK_PACE=none) and a fixed hour (MOCK_USAGE_HOUR) (#23628)
     "answered_via_mock",  # answered cards saying where each was answered, in the card history (#22663), MOCK_ANSWERED_VIA
     "turn_changes_mock",  # the Changed files card's switch, GET / PUT /api/v1/agents/turn-changes/settings (#23287), MOCK_TURN_CHANGES
     "message_pictures_mock",  # a message of yours with n pictures, drawn as one block (#23286), MOCK_MESSAGE_PICTURES

@@ -298,6 +298,8 @@ type extensions struct {
 	voice            *ExtensionConfig
 	voiceID          string
 	voiceGatewaySent string
+	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceVolcSpec).
+	voiceVolcSent string
 	// hubRelay is how a relayed manager's extensions reach the hub's API (hub_relay.go).
 	hubRelay hubRelay
 	// moduleSwitch is the manager's run-time module switch (Options.Modules), given when it made the extensions.
@@ -597,6 +599,13 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		return directUsageKeyNeedsURL(p, name, config)
 	}
 	reg.SettingsCheck = ps.settingsCheck // settings_check (extension_settings_check.go)
+	// The official imessage package is the built-in Messages connector's hand-off successor with the same inbox
+	// admission (its Inbox items enter through the host's built-in path, not extension triage), and its manifest
+	// carries only the machines setting by the hand-off shape; exempt that verified official-market package from the
+	// generic triage_rules install gate. The exemption is source- and slot-aware (imessageTriageRulesExempt): the
+	// id/shape alone is not proof of admission, so a dev directory, browser upload, remote plugin or private-market
+	// package with the same shape keeps the gate.
+	reg.TriageRulesExempt = imessageTriageRulesExempt
 	var own []string
 	for _, c := range h.connectors.All() {
 		if !slices.Contains(connector.MigratableConnectors, c.ID()) { // a plugin may take these over (connectors_migrate.go)
@@ -624,6 +633,11 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if m := imessageManifest(h); m != nil { // which Mac's Messages (imessage_extension.go); none without the module
 		if err := reg.AddBuiltin(m, "", false); err != nil {
 			h.logf("plugin imessage: %v", err)
+		} else {
+			// #16271: the official imessage package may take this row over (catalog upgrade, rollback and orphan
+			// adoption as for volc/voice); a node that announces builtin_handoffs runs the package's reader instead of
+			// the compiled-in one.
+			reg.AllowBuiltinHandoff(imessageExtensionID)
 		}
 	}
 	h.addVoiceExtension(ctx, reg, store) // `personad voice`, taking hub.json's entry of it over (voice_extension.go)
@@ -692,6 +706,14 @@ func (h *Manager) startExtensions(ctx context.Context) {
 // changed is the registry's news: the plugin runs again as it is now; one just upgraded that fails to come up is
 // rolled back.
 func (ps *extensions) changed(c extension.Change) {
+	// The scheduler's off-state fence runs FIRST, before applyRuntime stops or restarts the program: a disable,
+	// contribution switch-off, upgrade drop, uninstall or rename must bump the off generation and write the row
+	// pause (or delete the rows) synchronously before the mutating registry call returns, so a coalesced change
+	// pair cannot leave a due unpaused row for this tick's runDue (#23098 round-3 finding B2). It is wake-only after
+	// the durable transition; the loop's reconcile does the rest.
+	if ps.h != nil {
+		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
+	}
 	if ps.h != nil {
 		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
 		if c.Kind == "enabled" && !prune {
@@ -735,13 +757,13 @@ func (ps *extensions) changed(c extension.Change) {
 	ps.notifyAssistantGateChange(ctx, c, p, hp)
 	ps.notifyModelChannelsLifecycle(ctx, c, p, hp)
 	if ps.voiceID != "" && c.ID != ps.voiceID {
-		next := string(ps.voiceGatewaySpec(ctx))
+		next, nextVolc := string(ps.voiceGatewaySpec(ctx)), string(ps.voiceVolcSpec(ctx, true))
 		ps.mu.Lock()
-		changedGW := next != ps.voiceGatewaySent
+		changedGW := next != ps.voiceGatewaySent || nextVolc != ps.voiceVolcSent
 		ps.mu.Unlock()
 		if changedGW {
-			// Only the built-in is given the gateway's upstream (voiceSpec): a package that took its id is not
-			// restarted, which would drop its calls.
+			// Only the built-in is given the gateway's and Volcengine's upstreams (voiceSpec): a package that took its id
+			// is not restarted, which would drop its calls.
 			if vp := ps.reg.Get(ps.voiceID); vp != nil && vp.Record.Enabled && ps.isVoice(vp) {
 				ps.apply(ctx, ps.voiceID)
 			}
@@ -851,19 +873,8 @@ func (ps *extensions) changed(c extension.Change) {
 			}
 		}()
 	}
-	if ps.h != nil {
-		// The scheduler reconciles the declared jobs with the registry after every change; the kick makes its loop
-		// wake at once instead of waiting for the 30 s tick (#13402).
-		ps.h.schedulesChanged()
-		// An uninstall (the id is gone from the registry) deletes the host bookkeeping rows; a rename moves the
-		// public id, so the old id's rows go with it. Pause-on-disable and drop-by-upgrade are reconcile's job.
-		if c.Kind == "removed" && ps.reg.Get(c.ID) == nil {
-			ps.h.deleteExtensionSchedules(ctx, c.ID)
-		}
-		if c.Old != nil && c.Old.Record.ID != c.ID {
-			ps.h.deleteExtensionSchedules(ctx, c.Old.Record.ID)
-		}
-	}
+	// The scheduler's registry-change entry (synchronous off-pause/delete plus the wake kick) runs as the first
+	// statement of this hook via h.scheduleRegistryChanged; nothing scheduler-specific remains at the tail.
 }
 
 // watchUpgrade rolls an upgraded plugin back when it does not come up (only one that runs by itself or for a

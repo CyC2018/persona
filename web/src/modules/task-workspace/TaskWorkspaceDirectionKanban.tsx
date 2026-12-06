@@ -18,9 +18,8 @@
 // (keeping deeper grandchildren converged inside their parent card). Never shown in single-direction mode.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createTask, getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
-import { formatDate, t } from "../../i18n";
+import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { ago } from "../../lib/format";
 import { composing } from "../../lib/send-history";
 import {
   parseTodoBoardSectionKey,
@@ -28,8 +27,11 @@ import {
   type TodoBoardSectionKey,
 } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
+import { CountBadge } from "../../ui/CountBadge";
+import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import type { MenuItem } from "../../ui/menu-model";
+import { When } from "../../ui/When";
 import { TaskDetailView } from "../../views/tasks/TaskDetailView";
 import { reorganizeWorkspaceTasks, type WorkspaceFilterOption } from "./api";
 import type { HydratedTaskMeta } from "./useTaskTitleHydration";
@@ -1027,12 +1029,7 @@ export function TaskWorkspaceDirectionKanban({
                         <span className="truncate">{col.label}</span>
                       </button>
                     )}
-                    <span
-                      className="tw-kanban-col-count"
-                      data-testid="tw-kanban-col-active-count"
-                    >
-                      {col.activeTaskCount}
-                    </span>
+                    <CountBadge count={col.activeTaskCount} tone="neutral" data-testid="tw-kanban-col-active-count" />
                   </div>
 
                   {col.doneCount > 0 && (
@@ -1283,11 +1280,7 @@ export function TaskWorkspaceDirectionKanban({
                                 </span>
                               )}
 
-                              {card.updatedAt && (
-                                <span className="ml-auto shrink-0 tabular-nums whitespace-nowrap">
-                                  {ago(card.updatedAt) || formatDate(card.updatedAt)}
-                                </span>
-                              )}
+                              {card.updatedAt && <When at={card.updatedAt} className="ml-auto shrink-0 whitespace-nowrap" />}
                             </div>
 
                             {card.activeSubtasks.length > 0 && (
@@ -1326,28 +1319,30 @@ export function TaskWorkspaceDirectionKanban({
                                 })}
 
                                 {(hiddenSubtaskCount > 0 || isSubtasksExpanded) && (
-                                  <button
-                                    type="button"
+                                  // the card's click opens its drawer unless it came from a card action; a drag from
+                                  // here is not the card's
+                                  <span
                                     draggable={false}
-                                    data-tw-card-action="true"
-                                    data-testid="tw-kanban-subtask-more"
                                     onDragStart={(e) => {
                                       e.preventDefault();
                                       e.stopPropagation();
                                     }}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setExpandedSubtasks((prev) => ({
-                                        ...prev,
-                                        [card.id]: !isSubtasksExpanded,
-                                      }));
-                                    }}
-                                    className="tw-kanban-subtask-more"
+                                    className="self-start"
                                   >
-                                    {isSubtasksExpanded
-                                      ? t("task-workspace.kanban_subtasks_less")
-                                      : t("task-workspace.kanban_subtasks_more", { count: hiddenSubtaskCount })}
-                                  </button>
+                                    <DisclosureButton
+                                      kind="all"
+                                      count={card.activeSubtasks.length}
+                                      open={isSubtasksExpanded}
+                                      testId="tw-kanban-subtask-more"
+                                      data-tw-card-action="true"
+                                      onToggle={() =>
+                                        setExpandedSubtasks((prev) => ({
+                                          ...prev,
+                                          [card.id]: !isSubtasksExpanded,
+                                        }))
+                                      }
+                                    />
+                                  </span>
                                 )}
                               </div>
                             )}

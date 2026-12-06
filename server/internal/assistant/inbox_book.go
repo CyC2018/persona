@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +44,7 @@ type inboxBook struct {
 	handingOff            sync.Map       // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
 	botHandoff            sync.Mutex     // one pass forwarding explicit owner bot mentions to the main conversation
 	telling               sync.Map       // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
-	watchWakes            sync.Map       // session id -> externalWatchWakeMark: active same-chat external watch wake (inbox_external_watch.go)
+	watchWakes            sync.Map       // session id -> externalWatchWakeMark: active same-chat or dedicated external watch wake (inbox_external_watch.go)
 	snapshots             inboxSnapshots // the lists answered with a cursor, for GET /api/v1/inbox?since (inbox_delta.go)
 	mutes                 []InboxMute
 	mutesMu               sync.Mutex // one read-change-save of the kept mutes at a time
@@ -123,6 +124,7 @@ type inboxBook struct {
 	forwardLedger   map[string]inboxTodoForwardRecord
 	forwardPending  map[string]inboxTodoForwardRecord
 	forwardInFlight map[string]bool
+	taskTerm        taskapp.TerminalQueue
 }
 
 // inboxVia is what the last round said a subscription reads (the connector's id and the source's name), for the AI

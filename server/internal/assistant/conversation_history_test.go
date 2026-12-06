@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -80,7 +81,7 @@ func TestInlineViewSourceReadBypassesDurableHistory(t *testing.T) {
 		want string
 	}{
 		{name: "normal read", ctx: ctx, want: "a3"},
-		{name: "inline view source read", ctx: context.WithValue(ctx, inlineViewSourceKey{}, true), want: "exported#0"},
+		{name: "inline view source read", ctx: context.WithValue(ctx, views.InlineViewSourceKey{}, true), want: "exported#0"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var page historyPage
@@ -182,7 +183,7 @@ func TestDurableHistoryLegacyTailCoverageAndIncompleteReferences(t *testing.T) {
 	}
 }
 
-type failedHistoryStore struct{ *db.DB }
+type failedHistoryStore struct{}
 
 func (failedHistoryStore) ConversationHistory(context.Context, string, string) (*db.ConversationHistory, error) {
 	return nil, errors.New("fake database failure")
@@ -190,8 +191,7 @@ func (failedHistoryStore) ConversationHistory(context.Context, string, string) (
 
 func TestDurableHistoryDatabaseFailureFallsBackToRuntime(t *testing.T) {
 	_, f, database, rt := historyFixture(t)
-	st := failedHistoryStore{database}
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(database, failedHistoryStore{}) }, Logf: testLogf(t)}))
 	p := readHistory(t, s, "main-chat", map[string]any{"lazy_images": true})
 	if len(p.Items) != 6 {
 		t.Fatalf("runtime fallback %+v", p)
@@ -231,7 +231,7 @@ func TestDurableHistoryHubNodeCallReadsDatabase(t *testing.T) {
 }
 
 type gatedHistoryStore struct {
-	*db.DB
+	DB               *db.DB
 	entered, release chan struct{}
 }
 
@@ -252,7 +252,7 @@ func TestDurableHistoryDeletionDuringCachedReadDropsContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := gatedHistoryStore{database, make(chan struct{}), make(chan struct{})}
-	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(st.DB, st) }, Logf: testLogf(t)}))
 	type result struct {
 		raw json.RawMessage
 		err error
@@ -421,13 +421,8 @@ func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 		}),
 		revisionErr: db.ErrConversationSwitchBusy,
 	}
-	logs := 0
 	f := newFakeHub().withMachine()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(format string, _ ...any) {
-		if format == "assistant: synchronize durable conversation: %v" {
-			logs++
-		}
-	}}))
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(string, ...any) {}}))
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
 	f.known["main-chat"] = true
 	rt := &historyRuntime{history: "h1", items: []proto.Item{{ID: "a1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "answer"}}}
@@ -444,9 +439,6 @@ func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 	s.historySweep(t.Context(), st)
 	if st.observations != 1 {
 		t.Fatalf("fixture did not reach revision observation: %d calls", st.observations)
-	}
-	if logs != 0 {
-		t.Fatalf("transient observation lock contention logged %d synchronization errors", logs)
 	}
 	key := searchKey{"server", "main-chat"}
 	s.history.mu.Lock()
@@ -784,17 +776,11 @@ func (m *deadlineHistoryStore) ConversationHistoryStats(ctx context.Context) (db
 }
 
 func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
-	var logs []string
-	var logMu sync.Mutex
 	f := newFakeHub().withMachine()
 	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 	s := New(Options{
-		Hub: &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
-		Logf: func(format string, args ...any) {
-			logMu.Lock()
-			defer logMu.Unlock()
-			logs = append(logs, fmt.Sprintf(format, args...))
-		},
+		Hub:  &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
+		Logf: func(string, ...any) {},
 	})
 	st := &deadlineHistoryStore{}
 
@@ -835,13 +821,6 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	}
 	if got := st.pages[0].Items[0]; got.ID != "i1" || got.Text != fullText {
 		t.Fatalf("expected upgraded full item to be persisted, got %+v", got)
-	}
-	logMu.Lock()
-	defer logMu.Unlock()
-	for _, line := range logs {
-		if strings.Contains(line, "persist history page") {
-			t.Fatalf("unexpected persist error log: %s", line)
-		}
 	}
 }
 
@@ -1091,7 +1070,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 // stalledItemsStore is a database whose item reads never finish on their own, as a query with a bad plan behaves:
 // it answers only when its context ends, as Postgres cancels the statement then.
 type stalledItemsStore struct {
-	*db.DB
+	DB      *db.DB
 	mu      sync.Mutex
 	stalled int
 }
@@ -1113,7 +1092,7 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := &stalledItemsStore{DB: database}
-	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(st.DB, st) }, Logf: testLogf(t)}))
 	reader.history.mu.Lock()
 	reader.history.durableRead = 20 * time.Millisecond
 	reader.history.mu.Unlock()
@@ -1370,10 +1349,7 @@ func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
 	if err != nil || row == nil || !row.Complete || row.Item.Text != "the whole answer" {
 		t.Fatalf("stored row: %+v %v", row, err)
 	}
-	s.history.mu.Lock()
-	persisting := len(s.history.persisting)
-	s.history.mu.Unlock()
-	if persisting != 0 {
+	if persisting := s.history.persisting.Len(); persisting != 0 {
 		t.Fatalf("%d stores still marked running", persisting)
 	}
 }

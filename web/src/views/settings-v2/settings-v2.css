@@ -43,14 +43,16 @@
   line-height: 1.375;
 }
 
-/* Scoped v2 TOC layout: crisp centered 700px form column; expands cleanly when right-rail TOC is shown. */
+/* Scoped v2 TOC layout: crisp centered 700px form column; adapts cleanly to both non-fullscreen (1366-1440px)
+ * and full-screen focus mode so the right-rail TOC stays readable without cramping form controls or causing overflow. */
 [data-settings-v2] [data-settings-toc-header] {
   max-width: 748px;
   padding: 1.5rem 1.5rem 0;
 }
 
 [data-settings-v2] [data-settings-toc-mode="rail"] [data-settings-toc-header] {
-  max-width: 960px;
+  max-width: 920px;
+  padding: 1.5rem 1.25rem 0;
 }
 
 [data-settings-v2] [data-settings-toc-body] {
@@ -59,20 +61,46 @@
 }
 
 [data-settings-v2] [data-settings-toc-mode="rail"] [data-settings-toc-body] {
-  max-width: 960px;
-  gap: 1.75rem;
+  max-width: 920px;
+  padding: 1.25rem 1.25rem 2.5rem;
+  gap: 1.25rem;
 }
 
 [data-settings-v2] [data-settings-toc-main] {
+  min-width: 0;
   max-width: 700px;
   flex: 1 1 0%;
 }
 
 [data-settings-v2] [data-settings-toc="rail"] {
-  width: 168px;
+  width: 156px;
 }
 
-/* Desktop 228px left sidebar (4 balanced groups x 16 categories, 100% visible at 1280x800 without scroll). */
+[data-settings-v2] [data-settings-toc="rail"] button {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+@media (width >= 64rem) {
+  [data-app-shell][data-settings-focused] [data-settings-v2] [data-settings-toc-mode="rail"] [data-settings-toc-header] {
+    max-width: 960px;
+    padding-inline: 1.5rem;
+  }
+
+  [data-app-shell][data-settings-focused] [data-settings-v2] [data-settings-toc-mode="rail"] [data-settings-toc-body] {
+    max-width: 960px;
+    padding-inline: 1.5rem;
+    gap: 1.75rem;
+  }
+
+  [data-app-shell][data-settings-focused] [data-settings-v2] [data-settings-toc="rail"] {
+    width: 168px;
+  }
+}
+
+/* Desktop 228px left sidebar (4 balanced groups x 18 categories, 100% visible at 1280x800 without scroll). */
 .sv2-sidebar {
   display: flex;
   width: 228px;
@@ -107,7 +135,6 @@
 }
 
 .sv2-search-box {
-  margin-top: 6px;
   display: flex;
   height: 32px;
   align-items: center;
@@ -116,6 +143,10 @@
   background: var(--surface);
   padding: 0 10px;
   box-shadow: var(--shadow-btn);
+}
+
+.sv2-back-btn + .sv2-search-box {
+  margin-top: 6px;
 }
 
 .sv2-search-box:focus-within {
@@ -987,4 +1018,116 @@
   font-size: var(--text-label);
   line-height: 1.45;
   color: var(--ink);
+}
+
+/* Multi-CLI Skills observer list & read-only detail panel (#24153). */
+.sv2-skill-default-tag {
+  margin-left: 0.375rem;
+  border-radius: var(--radius-chip);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  padding: 0.0625rem 0.375rem;
+  font-size: 0.625rem;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+
+.sv2-engine-tab[aria-selected="true"] .sv2-skill-default-tag {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent-ink);
+}
+
+.sv2-skill-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: color-mix(in srgb, var(--inset) 55%, transparent);
+  padding: 0.375rem 1rem;
+  font-size: var(--text-submeta);
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+.sv2-skill-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.625rem 1rem;
+  text-align: left;
+  transition: background-color 150ms ease;
+}
+
+.sv2-skill-row:hover {
+  background: var(--hover);
+}
+
+.sv2-skill-name {
+  font-size: var(--text-meta);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.sv2-skill-desc {
+  margin-top: 0.125rem;
+  font-size: var(--text-submeta);
+  line-height: 1.375;
+  color: var(--ink-3);
+}
+
+.sv2-skill-chevron {
+  flex-shrink: 0;
+  color: var(--ink-3);
+  transition: transform 150ms ease;
+}
+
+.sv2-skill-detail {
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+  background: color-mix(in srgb, var(--inset) 50%, transparent);
+  padding: 0.75rem 1rem;
+}
+
+.sv2-skill-detail-desc {
+  font-size: var(--text-label);
+  line-height: 1.5;
+  white-space: pre-line;
+  word-break: break-word;
+  color: var(--ink-2);
+}
+
+.sv2-skill-detail-empty {
+  font-size: var(--text-submeta);
+  color: var(--ink-3);
+}
+
+.sv2-skill-meta {
+  margin-top: 0.625rem;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 1rem;
+  row-gap: 0.375rem;
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+  padding-top: 0.625rem;
+  font-size: var(--text-submeta);
+  line-height: 1.45;
+}
+
+.sv2-skill-meta dt {
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.sv2-skill-meta dd {
+  min-width: 0;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sv2-skill-row,
+  .sv2-skill-chevron {
+    transition: none;
+  }
 }

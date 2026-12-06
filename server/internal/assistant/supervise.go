@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -156,8 +157,9 @@ type TaskReview struct {
 	Note                string           `json:"note,omitempty"`
 	// UserCheck: an accepted review that still wants the owner to look themselves (task_review user_check): its
 	// "Please verify" waits for them instead of being passed by the supervisor (acceptance_supervisor.go, #3240).
-	UserCheck bool   `json:"user_check,omitempty"`
-	Link      string `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
+	UserCheck bool         `json:"user_check,omitempty"`
+	Links     []visualLink `json:"links,omitempty"`
+	Link      string       `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
 	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
 	VerifiedDelivery *reviewDelivery `json:"verified_delivery,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
@@ -917,7 +919,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 	for _, c := range agents {
 		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
 			if wait := now.Sub(cmp.Or(c.StateSince, c.UpdatedAt)); wait >= time.Minute {
-				return "等回答 " + humanDuration(wait), 0
+				return "等回答 " + schedule.HumanDuration(wait), 0
 			}
 			return "等回答", 0
 		}
@@ -928,7 +930,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		}
 		moved := taskprojection.LastSessionProgress(c)
 		if still := now.Sub(moved); !moved.IsZero() && still >= stallAfter(v.ExpectMinutes) {
-			return "卡住 " + humanDuration(still), 2
+			return "卡住 " + schedule.HumanDuration(still), 2
 		}
 	}
 	if v.state(t) == reviewRework {

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -78,6 +80,40 @@ func TestRelayRanks(t *testing.T) {
 	}
 	if !anyDecision([]superviseSignal{{Kind: sigReview}, {Kind: sigNeedsYou}}) || anyDecision([]superviseSignal{{Kind: sigStarted}, {Kind: sigStalled}}) {
 		t.Fatal("a supervision message waits on a decision exactly when one of its signals does")
+	}
+}
+
+func TestFailedStartMayUseAgyQueueDuringUnknownStatus(t *testing.T) {
+	var b relayBook
+	now := time.Now()
+	const id = "lead"
+	b.ownerSpokeLocked(id, now)
+	msg := digestRelayMsg([]superviseSignal{{Kind: sigFailed}}, now)
+	row := proto.Session{SessionID: id, SourceKind: proto.SourceRuntime, SourceInstanceID: proto.HostAgy, Agent: "agy", Status: proto.StatusUnknown}
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) <= 0 {
+		t.Fatal("the owner's input has not started yet")
+	}
+	row.Status = proto.StatusWorking
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	row.Status = proto.StatusUnknown
+	row.SourceInstanceID = "other"
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) <= 0 {
+		t.Fatal("an unrelated runtime's unknown status must keep the gate")
+	}
+	row.SourceInstanceID = proto.HostAgy
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) != 0 {
+		t.Fatal("an actionable failed start can use the companion's own queue")
+	}
+	if b.holdLocked(id, digestRelayMsg([]superviseSignal{{Kind: sigNeedsYou}}, now), now) <= 0 {
+		t.Fatal("other supervision still waits for the owner")
+	}
+	b.ownerSpokeLocked(id, now)
+	b.ownerRoundsSeenLocked([]proto.Session{row}, now)
+	if b.holdLocked(id, msg, now) <= 0 {
+		t.Fatal("new owner input must close the gate again")
 	}
 }
 
@@ -213,21 +249,21 @@ func TestScheduledRunWaitsForTheOwner(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	due := time.Now().Add(-time.Second)
-	setTasks(s, Task{ID: "fu_1", Title: "look again", Prompt: "look at the build again", Repeat: repeatOnce, At: due, Enabled: true,
+	setTasks(s, schedule.Task{ID: "fu_1", Title: "look again", Prompt: "look at the build again", Repeat: schedule.RepeatOnce, At: due, Enabled: true,
 		MachineID: "server", SessionID: "conv1"})
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	now := time.Now()
-	s.runDue(ctx, now)
-	s.sched.inflight.Wait()
+	s.schedule().RunDue(ctx, now)
+	s.schedule().SchedState().Inflight.Wait()
 	if task, _ := taskByID(s, "fu_1"); !task.Enabled || !task.LastRun.IsZero() || f.sentTo("conv1") != 0 {
 		t.Fatalf("while the owner talks: %+v, %d sent", task, f.sentTo("conv1"))
 	}
-	if next := s.nextDue(ctx, now); !next.After(now) || next.After(now.Add(300*time.Millisecond)) {
+	if next := s.schedule().NextDue(ctx, now); !next.After(now) || next.After(now.Add(300*time.Millisecond)) {
 		t.Fatalf("looked at again %s after now, want when the hold ends", next.Sub(now))
 	}
 	waitFor(t, "the owner's hold to end", func() bool { return len(s.ownersPresent(time.Now())) == 0 })
-	s.runDue(ctx, time.Now())
-	s.sched.inflight.Wait()
+	s.schedule().RunDue(ctx, time.Now())
+	s.schedule().SchedState().Inflight.Wait()
 	if task, _ := taskByID(s, "fu_1"); task.Enabled || f.sentTo("conv1") != 1 {
 		t.Fatalf("after the hold: %+v, %d sent", task, f.sentTo("conv1"))
 	}
@@ -238,18 +274,18 @@ func TestScheduledRunWaitsForTheOwner(t *testing.T) {
 	present := map[string]time.Time{"conv1": at.Add(-30 * time.Second), "own1": at.Add(-30 * time.Second)}
 	for _, tc := range []struct {
 		name string
-		t    Task
+		t    schedule.Task
 		due  time.Time
 		want time.Duration
 	}{
-		{"into the conversation the owner talks in", Task{SessionID: "conv1"}, at, 90 * time.Second},
-		{"into its own conversation the owner talks in", Task{RunSessionID: "own1"}, at, 90 * time.Second},
-		{"fresh recurring task does not interrupt its source", Task{SessionID: "conv1", Repeat: repeatInterval, FreshEachRun: true}, at, 0},
-		{"one-off still waits for its source", Task{SessionID: "conv1", Repeat: repeatOnce, FreshEachRun: true}, at, 90 * time.Second},
-		{"due 4 minutes ago: one more", Task{SessionID: "conv1"}, at.Add(-4 * time.Minute), time.Minute},
-		{"due 5 minutes ago: it runs", Task{SessionID: "conv1"}, at.Add(-5 * time.Minute), 0},
-		{"into another conversation", Task{SessionID: "conv9"}, at, 0},
-		{"into a new conversation", Task{}, at, 0},
+		{"into the conversation the owner talks in", schedule.Task{SessionID: "conv1"}, at, 90 * time.Second},
+		{"into its own conversation the owner talks in", schedule.Task{RunSessionID: "own1"}, at, 90 * time.Second},
+		{"fresh recurring task does not interrupt its source", schedule.Task{SessionID: "conv1", Repeat: schedule.RepeatInterval, FreshEachRun: true}, at, 0},
+		{"one-off still waits for its source", schedule.Task{SessionID: "conv1", Repeat: schedule.RepeatOnce, FreshEachRun: true}, at, 90 * time.Second},
+		{"due 4 minutes ago: one more", schedule.Task{SessionID: "conv1"}, at.Add(-4 * time.Minute), time.Minute},
+		{"due 5 minutes ago: it runs", schedule.Task{SessionID: "conv1"}, at.Add(-5 * time.Minute), 0},
+		{"into another conversation", schedule.Task{SessionID: "conv9"}, at, 0},
+		{"into a new conversation", schedule.Task{}, at, 0},
 	} {
 		if got := runHold(present, tc.t, tc.due, at); got != tc.want {
 			t.Errorf("%s: held %s, want %s", tc.name, got, tc.want)
@@ -551,19 +587,19 @@ func TestQueueWaitOfAHeldMessage(t *testing.T) {
 	if q, sent := s.queuedFor("conv1"), f.sentTo("conv1"); q != 1 || sent != 0 {
 		t.Fatalf("while the owner talks: %d queued, %d sent", q, sent)
 	}
-	if len(availEvents(s, queueWaitEvent)) != 0 {
+	if len(availEvents(s, availability.QueueWaitEvent)) != 0 {
 		t.Fatal("a queue wait recorded before the message went in")
 	}
-	waitFor(t, "the held message's queue wait", func() bool { return len(availEvents(s, queueWaitEvent)) == 1 })
+	waitFor(t, "the held message's queue wait", func() bool { return len(availEvents(s, availability.QueueWaitEvent)) == 1 })
 	longest := time.Since(queued).Seconds()
-	e := availEvents(s, queueWaitEvent)[0]
+	e := availEvents(s, availability.QueueWaitEvent)[0]
 	// From the owner's message to the end of the hold it waited ownerPresentFor, less what passed before it queued.
 	if wait, _ := e["wait"].(float64); wait < 0.2 || wait > longest || e["kind"] != proto.SourceConversation || e["depth"] != 1 {
 		t.Fatalf("queue wait %v, want between 0.2 and %.2f seconds", e, longest)
 	}
 	// One that goes straight in once the owner is quiet waited in no queue.
 	s.relayOrQueue(ctx, "conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "straight in", At: time.Now().UTC()})
-	if n := len(availEvents(s, queueWaitEvent)); f.sentTo("conv1") != 2 || n != 1 {
+	if n := len(availEvents(s, availability.QueueWaitEvent)); f.sentTo("conv1") != 2 || n != 1 {
 		t.Fatalf("%d sent, %d queue waits", f.sentTo("conv1"), n)
 	}
 }
@@ -593,7 +629,7 @@ func TestQueueWaitOfReRankedMessages(t *testing.T) {
 			idle := []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
 			for i := range 3 {
 				s.drainRelays("server", idle)
-				waitFor(t, "the next queue wait", func() bool { return len(availEvents(s, queueWaitEvent)) == i+1 })
+				waitFor(t, "the next queue wait", func() bool { return len(availEvents(s, availability.QueueWaitEvent)) == i+1 })
 			}
 			notices := f.notices()
 			if len(notices) != 3 {
@@ -605,7 +641,7 @@ func TestQueueWaitOfReRankedMessages(t *testing.T) {
 				if !strings.Contains(notices[i], names[selected]) {
 					t.Fatalf("message %d is %q, want %s", i, notices[i], names[selected])
 				}
-				e := availEvents(s, queueWaitEvent)[i]
+				e := availEvents(s, availability.QueueWaitEvent)[i]
 				want := tc.ages[selected].Seconds()
 				if wait, _ := e["wait"].(float64); e["kind"] != kinds[selected] || e["depth"] != selected+1 || wait < want || wait > want+30 {
 					t.Fatalf("queue wait %d is %v, want kind %s depth %d wait %.0f", i, e, kinds[selected], selected+1, want)

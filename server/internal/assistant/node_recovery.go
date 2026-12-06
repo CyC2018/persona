@@ -154,9 +154,9 @@ func (s *Service) nodeOfflineSince(machine string) (time.Time, bool) {
 // recovery sweep for affected tasks.
 func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
-		s.invalidateLauncherListCache(machine)
+		s.models().InvalidateLauncherListCache(machine)
 		s.startNodeReachable(ctx, machine)
-		if at := s.deviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
+		if at := s.models().DeviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
 			// Use the initial session event if it arrived; reconnect also wakes the sender when it did not.
 			s.inOrder(func() { s.syncTodoTokens(machine, at, nil) })
 		}
@@ -208,6 +208,7 @@ func (s *Service) nodeConnectedAt(ctx context.Context, machine string, now time.
 	if connectedAt.IsZero() {
 		connectedAt = now
 	}
+	s.observeMachineFreshness(ctx, id, connectedAt)
 
 	b.mu.Lock()
 	idx := b.indexLocked(id)

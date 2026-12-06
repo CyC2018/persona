@@ -29,6 +29,7 @@ const fixture: DigestData = {
       title: "Approve the digest rollout",
       score: 124,
       waiting_seconds: 86_400,
+      observed_at: "2026-12-05T11:00:00Z",
       reasons: [
         { code: "owner_decision_waiting_age", params: { age_days: 1 } },
         { code: "p0_card" },
@@ -83,6 +84,8 @@ describe("OverviewDigest", () => {
     expect(host.textContent).toContain("P0 卡片");
     expect(host.textContent).toContain("决策卡");
     expect(host.textContent).toContain("1 天");
+    expect(host.textContent).toContain("观测时间");
+    expect(host.querySelector('time[datetime="2026-12-05T11:00:00Z"]')).not.toBeNull();
     expect(host.textContent).toContain("Engineering");
     expect(host.textContent).toContain("1 活跃");
     expect(host.textContent).toContain("2 项");
@@ -96,6 +99,71 @@ describe("OverviewDigest", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(fetchMock).toHaveBeenLastCalledWith("direction", 10);
+  });
+
+  it("hides zero-open project history until explicitly requested", async () => {
+    const projectFixture: DigestData = {
+      axis: "project",
+      top_n: [],
+      clusters: [
+        { key: "active", label: "Active project", total: 3, open: 2, buckets: { in_progress: 2, done: 1 } },
+        { key: "legacy", label: "Legacy project", total: 1 },
+        { key: "historical", label: "Historical project", total: 128, open: 0, buckets: { done: 121, cancelled: 7 } },
+      ],
+    };
+    fetchMock.mockImplementation((axis: string) => Promise.resolve(axis === "project" ? projectFixture : fixture));
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    const project = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes("项目"));
+    await act(async () => { project!.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(host.textContent).toContain("Active project");
+    expect(host.textContent).toContain("Legacy project");
+    expect(host.textContent).not.toContain("Historical project");
+    const toggle = host.querySelector<HTMLButtonElement>("[data-history-toggle]");
+    expect(toggle).not.toBeNull();
+    await act(async () => { toggle!.click(); });
+    expect(host.textContent).toContain("Historical project");
+    await act(async () => { toggle!.click(); });
+    expect(host.textContent).not.toContain("Historical project");
+  });
+
+  it("suppresses a category chart with only one ungrouped cluster", async () => {
+    fetchMock.mockResolvedValue({ axis: "category", top_n: [], clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+  });
+
+  it("suppresses a direction chart with only one ungrouped cluster", async () => {
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    fetchMock.mockResolvedValue({ axis: "direction", top_n: [], clusters: [{ key: "ungrouped", total: 3, open: 1 }] });
+    const direction = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes("方向"));
+    await act(async () => { direction!.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
+  });
+
+  it("renders acceptance as verification, not an owner decision, and keeps its to-do deep link", async () => {
+    fetchMock.mockResolvedValue({
+      top_n: [{
+        id: "todo_synthetic_verification",
+        kind: "acceptance",
+        wait_kind: "acceptance",
+        title: "Synthetic accepted work",
+        score: 126,
+        waiting_seconds: 93_600,
+        reasons: [{ code: "acceptance_waiting_age", params: { age_hours: 26 } }],
+        deep_link: { todo_id: "todo_synthetic_verification" },
+      }],
+      totals: { waiting_on_owner: 0, acceptance_pending: 1, top_n: 1 },
+    } satisfies DigestData);
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+
+    expect(host.textContent).toContain("等你验收");
+    expect(host.textContent).toContain("待验收");
+    expect(host.textContent).not.toContain("等你决策");
+    expect(host.querySelector('a[data-digest-item="todo_synthetic_verification"]')?.getAttribute("href")).toBe("/todos?id=todo_synthetic_verification");
   });
 
   it("shows the quiet empty state when nothing is ranked or clustered", async () => {

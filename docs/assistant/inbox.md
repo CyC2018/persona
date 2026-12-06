@@ -584,7 +584,7 @@ Triage, drafting, AI twin, done state, and retention use hub's generic logic.
   - Limits, all from the hub starting an item only for a move later than the thread's closed one: going to another account and back leaves the first account's still-unread notifications out of the inbox until their threads move (their items were closed when the account changed); so does a shared thread whose item was closed before the new account's thing was read (past the 30 threads of the first poll, a detail read that failed, or a first poll that failed or ran with few requests left). Where the old account's move on a shared thread is later than the new account's notification, the old item stays open and cannot be answered. An item taken over keeps a reply suggested for it while it was the old account's until the new move replaces it. A renamed login counts as another account. The knowledge base's GitHub cursor is the hub's and is not reset. Items a hub collected under another account before this change carry no mark and are not told apart. Without a store that can be written the account is not kept, and a login that changes across a restart is not noticed.
 - **Send** = PR / issue comment (`POST /repos/{o}/{r}/issues/{n}/comments`); tapping Send is confirmation. `reply_to` says "Comment on … (visible to everyone with repository access)." CI failures cannot be replied to (Hand to AI only).
 - App (only iOS passes `?sources=all`; Mac, Watch, Android do not see this step):
-  - Row: the latest actor's initial (GitHub sends no picture yet: whose a row would show is #10931), GitHub badge, `label` (Review requested / Mentions / CI failed…), second line "repository#number · who: content."
+  - Row: the picture of the latest actor other than the user (a comment, a review or a line comment, else whoever opened the thread); when every move is the user's own, the repository owner's picture (the organisation's or the person's); a CI failure (GitHub Actions) also shows the repository owner's (#10931). Both GitHub connectors send it as their avatar media ref (`avatar:<login>:<version>`), which `Media` serves without the conversation page having been read (`server/internal/modules/github/inbox_avatar.go`); the initial shows while it loads or without one. GitHub badge, `label` (Review requested / Mentions / CI failed…), second line "repository#number · who: content."
   - GitHub filter appears only when items exist.
   - Generic `InboxConnectorDetailView`: title, thread, Open in GitHub (in-App web card), hub-read content. No PR page or diff page.
   - With no GitHub items, the UI is unchanged.
@@ -1219,8 +1219,44 @@ where something needs you.
 - **No counts**: History has no badge, the sidebar has no Notifications row, and its filters carry no numbers. The Inbox badge keeps
   counting unread Needs-you items only. A count of what needs you is the hub's to give (`docs/protocol/counts.md`); the iPhone's
   former Notifications badge and the main conversation's "Notifications N" capsule counted the list on the device, often 99+.
-- **Filters**: Unhandled · Handled · All, All first (the web adds the kind chips). A held push cannot be marked handled, so it is in All
-  only. Marking a record handled or reopening it stays.
+- **Rows (2026-12-06, #23235, iPhone #23228)**: one record is one compact row, about 44 px: an icon tile in a light tint of what
+  the record is and how it went (success green, failure red, a notice blue, the rest neutral), the title, a short state word, one line
+  of what it said, the time, ›. The whole row opens where the record came from; its exact time and the other ways there (the to-do, the
+  session) are in its ⋯ and right-click menu (iPhone: long press), not in buttons over every row. Consecutive routine successes of one
+  scheduled task are one row ("Evening review · all 2 runs done") that opens in place onto each run. Records sit under the day they
+  happened, every day with a heading of its own: today's is named Today and its rows say how long ago, an earlier day's is its date and
+  its rows leave the time to the heading and the menu (DESIGN_SYSTEM 5.8). A phone has room for two lines, so it keeps the title and
+  the time on the first and the state word and the summary on the second, which makes the row about 56 px. Why a tint and not a solid
+  fill: six solid marks down a list read as six warnings, which a record that went fine is not. The owner approved this design in the
+  Persona main chat on 2026-12-06.
+- **On the iPhone (#23228, #23025)**: the same rows in an inset grouped list, about 60 pt, the state word in its tile's color, the
+  kind menu at the top trailing corner. Tapping a row opens its details in a sheet; the long press shows the exact time and opens the
+  same place. VoiceOver reads the title, the line under it and the exact time. The iPhone's own marking code went with Mark handled /
+  Reopen; the hub's state and its `POST …/ack` are unchanged. A card you answered is titled by what it asked (several questions: all
+  of them, listed) or what it did, its second line how it ended, the answer and where it was answered (only when the hub recorded a
+  device name, an extension or a channel); a decision you made is titled by its to-do, its second line how it went and the note it
+  was asked with.
+- **Filters**: one "All ⌄" menu at the end of the filter row (#23839), whose trigger says the kind on show: All ·
+  Notifications · Decisions · Cards · Scheduled tasks, the same words as iPhone's (#23025).
+- **A card says what it is about (#23839)**: a permission card's row and its details say the action in the owner's words -- "Add an
+  event to your calendar", not "ol POST /calendar/events '{"summary":"..."}'" -- for the few actions Persona takes on your behalf;
+  anything else falls back to the command, which is true of any of them. The words come from a table the clients share
+  (`spec/fixtures/permission-title/cases.json`, web `web/src/lib/permission-title.ts`, iPhone #23884) and nothing there guesses.
+  Words written about the card itself win over the table, in the same order on every client: the sentence the hub will send with
+  the card (#20160), then the table, then the client's own title.
+  This is a stopgap: a card should arrive from the hub with one sentence saying what it asks for (#20160), the way shared product
+  truth does (`docs/architecture/server-first-logic.md`). The card itself, as it came, stays in the details panel.
+- **Details without leaving the list (#23839)**: a row opens what the record says — a panel at the right of the list on
+  a wide screen, the phone's sheet on a narrow one — with when it happened, where its card was answered (when the
+  record says), where it came from, how it stands, then each question with the answer it got, and for a permission card
+  what was asked as it came, with a way to copy it. Open conversation / Open to-do are its footer and the row's ⋯ menu,
+  the two ways out of the list; the row itself no longer jumps away (iPhone opens its drawer the same way, #23228). History has no handled / unhandled state of its own (the D8 decision): the Unhandled ·
+  Handled · All filter, the Handled word and Mark handled / Reopen are gone from it, and nothing on the page counts. The hub keeps
+  recording its own handled state for the records it already has (`docs/assistant/assistant.md`); stored records are not migrated.
+- **The keyboard walks the list (#23907)**: the arrow keys move between rows in the order the list draws them, across the
+  day headings and into a merged scheduled task's runs once they are open; neither end wraps. Enter opens the record
+  (a row is a button) and Esc closes its details and puts focus back on the row, so the arrows carry on from there. An
+  open menu or the phone's sheet takes Esc first, through the shared escape stack.
 - **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
   Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications", in the app's language (**Inbox › History**); iPhone a link
   to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push
@@ -1418,7 +1454,9 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   `actions`, and the item's page `handoff` (presets and eligible destinations). The rules are `server/internal/assistant/inboxoffer` (a
   domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox_offers.go`; the wire shapes are
   `schema/wire/inbox-offers.schema.json` and the shared cases `spec/fixtures/inbox-offers`. Fields are in
-  `docs/protocol/protocol.md` ("Item offers"). Decisions where the clients disagreed:
+  `docs/protocol/protocol.md` ("Item offers"). A suggestion's actions end with `later` (#24104), which puts the card
+  aside where a conversation shows it, on that device only, except on a reply whose target conversation changed.
+  Decisions where the clients disagreed:
   - Draft reply follows the iPhone's rule, the stricter one: answerable (a connector's thread only when its connector takes
     replies), open and without a suggested reply waiting; the web offered it on done items and beside a waiting reply.
     The manager adds the visibility quarantine and a reply-policy classification made for what the item holds now. A

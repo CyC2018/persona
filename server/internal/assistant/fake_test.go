@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -534,7 +535,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			return nil, f.failSendOnce[p.Device+"/"+sid]
 		}
 		f.sentOnce = append(f.sentOnce, a)
-		if id, _ := a["client_msg_id"].(string); strings.HasPrefix(id, "model-retry:") {
+		if id, _ := a["client_msg_id"].(string); strings.HasPrefix(id, "model-retry:") || strings.HasPrefix(id, "work-wake:") || strings.HasPrefix(id, "reanswer:") {
 			for _, prior := range f.agentSent {
 				if prior["client_msg_id"] == id {
 					return json.RawMessage(`{}`), nil
@@ -656,7 +657,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 					external = append(external, l)
 				}
 			}
-			return json.Marshal(launcherListing{Source: proto.ExternalLauncherSource, Launchers: external})
+			return json.Marshal(models.LauncherListing{Source: proto.ExternalLauncherSource, Launchers: external})
 		}
 		if f.launcherGate != nil {
 			gate := f.launcherGate
@@ -707,7 +708,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			models = []proto.AgentModel{}
 		}
 		return json.Marshal(proto.LauncherModels{Agent: launcherAgent(name), Models: models, Locked: f.modelsLocked[name]})
-	case DeviceLaunchersCatalog:
+	case models.DeviceLaunchersCatalog:
 		if !f.catalogNodes {
 			return nil, fmt.Errorf("unknown method %s", p.Method)
 		}
@@ -720,7 +721,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.catalog[p.Device] = m.Launchers
 		return json.RawMessage(`{"ok":true}`), nil
-	case DeviceLaunchersOwnService:
+	case models.DeviceLaunchersOwnService:
 		agent, _ := a["agent"].(string)
 		st, ok := f.ownServices[p.Device+"/"+agent]
 		if !ok {
@@ -1183,7 +1184,7 @@ func (f *fakeHub) itemsReadAfter(from int) bool {
 	return false
 }
 
-// watcherReadAfter is the goroutine ("goroutine N") of the first run watcher (watchScheduledRun, through
+// watcherReadAfter is the goroutine ("goroutine N") of the first run watcher (WatchScheduledRun, through
 // waitTurnEnd's poll) that read sid's session after the first `from` calls, or "" when none did yet. Calls are logged
 // under the lock the sessions are, so that read saw every change made before `from` was taken.
 func (f *fakeHub) watcherReadAfter(from int, sid string) string {
@@ -1204,7 +1205,7 @@ func runWatcherGoroutine() (string, bool) {
 	buf := make([]byte, 1<<14)
 	stack := string(buf[:runtime.Stack(buf, false)])
 	header, _, _ := strings.Cut(stack, " [")
-	return header, strings.Contains(stack, ".watchScheduledRun(")
+	return header, strings.Contains(stack, ".WatchScheduledRun(")
 }
 
 func (f *fakeHub) callCount() int {
@@ -1218,6 +1219,8 @@ func (f *fakeHub) eventTypes() string {
 	defer f.mu.Unlock()
 	return strings.Join(f.events, " ")
 }
+
+var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRepos // store fakes' replacements (#24085)
 
 // memStore is platformtest.MemStore (settings kept as JSON, like Postgres does; no plans or feed, as a hub without a
 // database keeps those in memory, as Service does with no store) with the tables only the root package's tests need:
@@ -1481,7 +1484,7 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
-	t.Cleanup(s.stopReceiptRechecks)
+	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal() })
 	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
@@ -1501,7 +1504,7 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	s.noReportHold = true
 	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
 	// execution_discovered_test.go turns this off to exercise production opt-in directly.
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	// And with no information tagging (info_tag.go), as before it: its tests turn it on (f.infoTagModel).
 	s.noInfoTag = !f.infoTagModel
 	if f.settings != nil {
@@ -1872,9 +1875,9 @@ type fakeAnswer struct {
 }
 
 // modelRecordOf is what s's model configuration has purpose set to.
-func modelRecordOf(t *testing.T, s *Service, purpose string) modelRecord {
+func modelRecordOf(t *testing.T, s *Service, purpose string) models.ModelRecord {
 	t.Helper()
-	r, err := s.modelRecord(context.Background(), purpose)
+	r, err := s.models().ModelRecord(context.Background(), purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1885,7 +1888,7 @@ func modelRecordOf(t *testing.T, s *Service, purpose string) modelRecord {
 func setModel(t *testing.T, s *Service, purpose string, b ModelBinding) {
 	t.Helper()
 	r := modelRecordOf(t, s, purpose)
-	if err := s.saveModel(context.Background(), purpose, modelRecord{Revision: r.Revision, Binding: b}); err != nil {
+	if err := s.models().SaveModel(context.Background(), purpose, models.ModelRecord{Revision: r.Revision, Binding: b}); err != nil {
 		t.Fatal(err)
 	}
 }

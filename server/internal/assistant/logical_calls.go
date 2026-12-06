@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -162,12 +163,12 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 	if err != nil {
 		return nil, err
 	}
-	if startScopeMethods[method] || method == DeviceSessionSendOnce || method == "assistant.segment.prepare" || method == "session.modes" || method == "session.switch" {
+	if models.StartScopeMethods[method] || method == DeviceSessionSendOnce || method == "assistant.segment.prepare" || method == "session.modes" || method == "session.switch" {
 		var execution struct {
 			Launcher string `json:"launcher"`
 		}
 		if json.Unmarshal(raw, &execution) == nil && execution.Launcher != "" {
-			if err := s.launcherScopeErr(ctx, machine, execution.Launcher); err != nil {
+			if err := s.models().LauncherScopeErr(ctx, machine, execution.Launcher); err != nil {
 				return nil, err
 			}
 		}
@@ -357,6 +358,15 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 			}
 		}
+		var activeCarry *notesCarry
+		if method == assistantwire.DeviceAssistantAnswerAgain || logicalSendMethod(method) {
+			if c, _ := ctx.Value(notesCarryKey{}).(*notesCarry); c != nil {
+				activeCarry = c
+			} else if found := s.notesInFlightCarry(ctx, id, notesCarryMsg(p)); found != nil {
+				activeCarry = found
+				ctx = context.WithValue(ctx, notesCarryKey{}, found)
+			}
+		}
 		if method == assistantwire.DeviceAssistantAnswerAgain {
 			if current.Switch != nil {
 				return logicalRefusal(ctx, "busy")
@@ -419,6 +429,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 							return e
 						}
 					}
+					s.notesSendOutcome(ctx, activeCarry, false)
 					reply := logicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected" && seen != db.ConversationInputDismissed, Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
 					if reply.Queued {
 						// Not gone in yet: the sender sees its bubble with why at once (logical_undelivered.go), and so does
@@ -505,6 +516,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					return err
 				}
 				if applied {
+					s.notesSendOutcome(ctx, activeCarry, false)
 					directPolicyStore = switches
 				}
 			}
@@ -724,14 +736,14 @@ func (s *Service) logicalSendModel(ctx context.Context, machine, session string,
 			}
 			delete(p, "model")
 			purpose := s.conversationModelPurpose(ctx, machine, session)
-			if err := preservePermissionMode(p, func() error { return s.applyModel(ctx, purpose, p) }); err != nil {
+			if err := preservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
 				return true, err
 			}
 			return true, nil
 		} else {
 			p["model"] = a.Model
 		}
-	} else if err := checkModelID(model); err != nil {
+	} else if err := models.CheckModelID(model); err != nil {
 		return true, err
 	}
 	if effort, _ := p["effort"].(string); effort == "" {
@@ -778,7 +790,7 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 	if strings.TrimSpace(model) == "" {
 		delete(params, "model")
 	}
-	err := preservePermissionMode(params, func() error { return s.applyPickedModel(ctx, params) })
+	err := preservePermissionMode(params, func() error { return s.models().ApplyPickedModel(ctx, params) })
 	if _, set := params["model"]; had && !set {
 		params["model"] = "" // the launcher's own default, sent as before
 	}

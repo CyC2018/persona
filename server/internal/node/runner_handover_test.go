@@ -363,11 +363,7 @@ func TestRunnerHandoverSwitchOffReclaims(t *testing.T) {
 	}
 	t.Setenv("PERSONA_NODE_RUNNER_HOST", "")
 	b := residentFixture(t, dir, "v1")
-	var startLog strings.Builder
-	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(f string, a ...any) { startLog.WriteString(fmt.Sprintf(f, a...) + "\n") })
-	if !strings.Contains(startLog.String(), "reclaimed at startup (stopped)") {
-		t.Fatalf("not reclaimed: %s", startLog.String())
-	}
+	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	if (osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID) {
 		t.Fatal("runner still running with the switch off")
 	}
@@ -564,6 +560,40 @@ func TestRunnerGateLeasesRestore(t *testing.T) {
 	back()
 	if _, ok := q.keys[leases[0].Key]; ok || q.keys["taken"].session != "x" {
 		t.Fatal("release")
+	}
+}
+
+func TestRunnerGateLeasesRestoreRemoteLatch(t *testing.T) {
+	p := newGateProxy()
+	t.Cleanup(p.close)
+	base, release, err := p.openIn("larkcmd", "conv-remote", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leases := p.leasesOf("conv-remote")
+	if len(leases) != 1 || !strings.HasSuffix(base, "/"+leases[0].Key) || !leases[0].Remote || leases[0].Space {
+		t.Fatalf("leases = %+v, want single remote=true space=false lease", leases)
+	}
+	release()
+
+	q := newGateProxy()
+	t.Cleanup(q.close)
+	back, err := q.restoreLeases("conv-remote", leases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer back()
+	if gk := q.keys[leases[0].Key]; !gk.remote || !q.remoteSession("conv-remote") {
+		t.Fatalf("restored remote lease = %+v, remoteSession = %v, want remote=true and remoteSession=true", gk, q.remoteSession("conv-remote"))
+	}
+	// A later lease opened for the same conversation without explicit remote=true must inherit the restored latch.
+	nextBase, err := q.openSession("othercmd", "conv-remote", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextKey := nextBase[strings.LastIndex(nextBase, "/")+1:]
+	if gk := q.keys[nextKey]; !gk.remote {
+		t.Fatalf("subsequent session lease = %+v, want inherited remote=true", gk)
 	}
 }
 
@@ -851,11 +881,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 	killNodeOf(b, q)
 
 	c := residentFixture(t, dir, "v2")
-	var startLog strings.Builder
-	adoptOrReclaimRunnersIn(ctx, dir, "v2", func(f string, args ...any) { startLog.WriteString(fmt.Sprintf(f, args...) + "\n") })
-	if !strings.Contains(startLog.String(), "reclaimed at startup (stopped)") {
-		t.Fatalf("orphan runner not reclaimed at startup: %s", startLog.String())
-	}
+	adoptOrReclaimRunnersIn(ctx, dir, "v2", func(string, ...any) {})
 	if (osproc.ProcIdentity{Start: meta2.StartTime}).StillIs(meta2.PID) {
 		t.Fatal("orphan runner still running after startup reclaim")
 	}

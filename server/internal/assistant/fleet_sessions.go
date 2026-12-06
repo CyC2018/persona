@@ -13,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,10 +42,10 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	reconnected := len(before) > 0 && !connected.Equal(beforeConn)
 	var unsure []proto.Session
 	var inlineUpdates []SessionRef
-	var workingInlineUpdates []workingInlineUpdate
+	var workingInlineUpdates []views.WorkingInlineUpdate
 	var a2aIdleRefs []a2aRef
 	fm, hasMachine := s.fleetMachine(machine)
-	_, hasInlineStore := s.store().(inlineViewStore)
+	_, hasInlineStore := s.store().(views.InlineViewStore)
 	now := time.Now()
 	for i := range list {
 		list[i].MachineID = machine
@@ -53,8 +55,8 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 	for _, sess := range list {
 		// Any agent (herdr or headless, started by Persona or not) finishing a turn may notify the phone.
 		was, key := before[sess.SessionID], machine+"/"+sess.SessionID
-		s.noteUpstreamRow(machine, sess, now) // consecutive upstream 5xx / pool-exhaustion turns (fleet_upstream.go)
-		s.availSeen(machine, &sess, was, now) // the owner's wait for a reply (availability.go)
+		s.noteUpstreamRow(machine, sess, now)                                     // consecutive upstream 5xx / pool-exhaustion turns (fleet_upstream.go)
+		s.availability().AvailSeen(machine, &sess, was.Status, was.LastText, now) // the owner's wait for a reply (availability/availability.go)
 		prev := was.Status
 		s.projectReviewSession(s.runCtx(), sess, prev)
 		wasWorking := prev == proto.StatusWorking || was.WorkingBeforeUnknown
@@ -124,9 +126,9 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			} else if sess.Status == proto.StatusWorking &&
 				(wasWorking || prev == proto.StatusDone || prev == proto.StatusIdle) &&
 				(sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt) || (sess.WokeByTask && !was.WokeByTask)) {
-				workingInlineUpdates = append(workingInlineUpdates, workingInlineUpdate{
-					ref: SessionRef{MachineID: machine, SessionID: sess.SessionID},
-					agy: isAntigravityInlineSession(sess.SessionID, sess),
+				workingInlineUpdates = append(workingInlineUpdates, views.WorkingInlineUpdate{
+					Ref: SessionRef{MachineID: machine, SessionID: sess.SessionID},
+					Agy: views.IsAntigravityInlineSession(sess.SessionID, sess),
 				})
 			}
 		}
@@ -143,15 +145,15 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 				s.clearAutopullReplenishTurn(machine, sess.SessionID)
 			}
 			if id := sess.SessionID; prev == proto.StatusWorking { // by id: a closure over sess would put every row on the heap
-				s.inOrder(func() { s.availStopped(machine, id, now) }) // its round is over (availability.go)
+				s.inOrder(func() { s.availability().AvailStopped(machine, id, now) }) // its round is over (availability/availability.go)
 			}
 		}
 		if sess.Status == proto.StatusWorking && backgroundRunning(sess) && !s.meetingTurnNow(machine, sess.SessionID) {
 			s.turnsBook().sawBackground(key, now)
 		}
 	}
-	s.availSweep(machine, list, now) // the waits of conversations no longer listed (availability.go)
-	s.pruneGoneQuiet(machine)        // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
+	s.availability().AvailSweep(machine, list, now) // the waits of conversations no longer listed (availability/availability.go)
+	s.pruneGoneQuiet(machine)                       // the verdicts and Stops of task Agents no longer listed (silent_turns.go)
 	s.pruneGoneUpstream(machine, list)
 	s.pruneAutopullGoneTurns(machine, list)
 	s.observeIdleSessions(machine, list, connected)
@@ -168,10 +170,10 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		go s.recheckMissingReplies(context.Background(), machine, list)
 	}
 	for _, ref := range inlineUpdates {
-		s.inOrder(func() { go s.registerInlineTurn(context.Background(), ref) })
+		s.inOrder(func() { go s.viewsComp().RegisterInlineTurn(context.Background(), ref) })
 	}
 	for _, u := range workingInlineUpdates {
-		s.inOrder(func() { s.reconcileWorkingInlineTurn(s.runCtx(), u.ref, u.agy) })
+		s.inOrder(func() { s.viewsComp().ReconcileWorkingInlineTurn(s.runCtx(), u.Ref, u.Agy) })
 	}
 	for _, sess := range unsure {
 		go s.reconnectedTurnEnd(machine, sess, now)
@@ -422,9 +424,16 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 		// Before the list: a session just archived is never in neither of them on the hub.
 		s.tellArchived(machine, archived, hide)
 	}
-	// Whether told now or the same as told last: when its first Just finished row runs out (republishFinished).
+	// Whether told now or the same as told last: when its first Just finished row runs out (republishFinished), and
+	// the filtered awaiting-reply cache (shownList) in case hub deletion visibility changed while the wire payload did not.
 	s.noteFinishedDue(machine, finishedDue(list, justFinishedFor(s.triageCfg(context.Background()))))
 	s.attachViews(machine, list) // Session.view (fleet_views.go)
+	f.shownMu.Lock()
+	if f.shown == nil {
+		f.shown = map[string][]proto.Session{}
+	}
+	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
+	f.shownMu.Unlock()
 	msg := s.toldList(machine, list, &f.spaces)
 	// json.Marshal's bytes, encoded into the one buffer and compared with the list told last by length and SHA-256: a
 	// list that is the same (most of them) is not told again, and none of them is kept (#3197: 3.6 MB at 20 computers
@@ -445,12 +454,6 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 		f.sent = map[string]sentList{}
 	}
 	f.sent[machine] = told
-	f.shownMu.Lock()
-	if f.shown == nil {
-		f.shown = map[string][]proto.Session{}
-	}
-	f.shown[machine] = awaitingReply(list)
-	f.shownMu.Unlock()
 	// As json.Marshal wrote them (rpc.Marshaled): the bus puts them into its line as they are. As json.RawMessage its
 	// encoder checked and copied the whole list twice more to write the same line. Nil (the list does not encode) is
 	// told as null either way.
@@ -472,7 +475,7 @@ func (s *Service) toldList(machine string, list []proto.Session, orders *spaceor
 		MachineID: wireids.MachineID(machine),
 		Sessions:  list,
 		Muted:     s.mutedSessions(machine, list),
-		Spaces:    orders.FleetSpaces(machine, list, s.pinsNow()),
+		Spaces:    orders.FleetSpaces(machine, s.withoutHubDeleted(machine, list), s.pinsNow()),
 	}
 }
 
@@ -755,7 +758,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	s.decorateSubagents(context.Background(), machine, list)
 	s.decorateTodos(machine, list)
 	s.applySupervisedQuietUnread(machine, list)
-	s.applyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
+	s.schedule().ApplyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
 	for i := range list {
 		if list[i].ForegroundStalledSince != 0 && taskprojection.ForegroundStallSince(&list[i], time.Now()).IsZero() {
 			list[i].ForegroundStalledSince = 0
@@ -777,7 +780,7 @@ func reconcileFoldedEffort(row *proto.Session) {
 	if row == nil || row.ModelPick == nil || row.ModelPick.Effort == "" || row.Model == "" {
 		return
 	}
-	base, suffixEffort, ok := splitEffortSuffix(proto.TrimModelWindow(row.Model))
+	base, suffixEffort, ok := models.SplitEffortSuffix(proto.TrimModelWindow(row.Model))
 	if !ok || suffixEffort != row.ModelPick.Effort {
 		return
 	}
@@ -796,6 +799,9 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		return s.deletedRow(context.Background(), row), true
 	}
 	if row, ok := s.listedSession(machine, sid); ok {
+		if s.sessionHiddenByHubDeletion(machine, row) {
+			return proto.Session{}, false
+		}
 		return row, true
 	}
 	row, ok, err := s.archivedRow(context.Background(), machine, sid)
@@ -803,6 +809,9 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 		s.logf("load agent archives: %v", err)
 	}
 	if !ok {
+		return proto.Session{}, false
+	}
+	if s.sessionHiddenByHubDeletion(machine, row) {
 		return proto.Session{}, false
 	}
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))

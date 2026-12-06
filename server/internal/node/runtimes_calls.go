@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -189,22 +190,22 @@ func (n *Node) agyHasRawPaneAttribution(conversation string) bool {
 		if a.PaneID == "" {
 			continue
 		}
-		if reportedAgyConversation(a) == conversation || n.agyReports[a.PaneID].conversation == conversation {
+		if n.agyHerdrReportedLocked(a) == conversation || n.agyHookReportedLocked(a.PaneID) == conversation {
 			return true
 		}
-		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation {
+		if b := n.agyBound[a.PaneID]; b.verified && b.conversation == conversation && !n.agyIsClearedLocked(a.PaneID, conversation) {
 			return true
 		}
 	}
 	for _, agents := range n.hostAgents {
 		for _, a := range agents {
-			if a.PaneID != "" && reportedAgyConversation(a) == conversation {
+			if a.PaneID != "" && n.agyHerdrReportedLocked(a) == conversation {
 				return true
 			}
 		}
 	}
-	for _, rep := range n.agyReports {
-		if rep.conversation == conversation && time.Since(rep.at) <= agyReportGrace {
+	for pane, rep := range n.agyReports {
+		if n.agyHookReportedLocked(pane) == conversation && time.Since(rep.at) <= agyReportGrace {
 			return true
 		}
 	}
@@ -265,7 +266,7 @@ type runtimeCallParams struct {
 	Force             bool                      `json:"force"`
 	SessionID         string                    `json:"session_id"`
 	Text              string                    `json:"text"`
-	Images            []proto.Image             `json:"images"`
+	Images            []proto.Image             `json:"images,omitempty"`
 	SinceSeq          int                       `json:"since_seq"`
 	History           string                    `json:"history"`
 	FoldWork          bool                      `json:"fold_work"`
@@ -425,7 +426,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						return err
 					}
 				}
-				input := map[string]any{"session_id": p.SessionID, "text": p.Text, "images": p.Images}
+				input := map[string]any{"session_id": p.SessionID, "text": p.Text}
+				if len(p.Images) > 0 {
+					input["images"] = p.Images
+				}
 				if !syntheticSegment {
 					input["client_msg_id"] = opts.ClientMsgID
 				}
@@ -464,6 +468,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
 				out, err := call(method, input)
 				finishAgy(err, false)
+				if err != nil {
+					n.logRuntimeSendErr(h, method, p.SessionID, err)
+				}
 				said = out
 				if err == nil && h.agent() == agyAgent && n.clearAgyStopped(p.SessionID, sentAt) {
 					n.publishSessionsSoon()
@@ -645,15 +652,27 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			modeParams["orchestrator"] = orch
 		}
-		if isInbox {
-			if !n.runtimeSupportsInbox(h) {
-				return nil, refusal(
-					proto.CodeLauncherIncompatible,
-					i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-					map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
-				), true
+		var st sessionState
+		if n.state != nil {
+			st, _ = n.state.get(p.SessionID)
+		}
+		if isInbox && !n.runtimeSupportsInbox(h) {
+			return nil, refusal(
+				proto.CodeLauncherIncompatible,
+				i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+				map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
+			), true
+		}
+		if h.agent() == agyAgent && st.Launcher != "" {
+			ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
+			if err != nil {
+				return nil, err, true
 			}
-			st, _ := n.state.get(p.SessionID)
+			if ch != nil {
+				modeParams["channel"] = ch
+			}
+		}
+		if isInbox {
 			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
 			modeToken := randHex(16)
 			n.runtimes.beginOriginStart(h, modeToken, originInbox, st.Launcher, cwd, p.SessionID)
@@ -679,6 +698,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 		}
 		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" {
+			h.clearPendingPlanMode(p.SessionID)
 			effectiveMode := p.PermissionMode
 			if res.PermissionMode != "" && slices.Contains(permissionModes, res.PermissionMode) {
 				if !isInbox || (res.PermissionMode != "auto" && res.PermissionMode != proto.ModePlan && (p.PermissionMode == proto.ModeBypass || res.PermissionMode != proto.ModeBypass)) {
@@ -709,7 +729,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if err := json.Unmarshal(params, &edit); err != nil {
 			return nil, err, true
 		}
-		out, err := call(method, map[string]any{"session_id": p.SessionID, "keep": edit.Keep})
+		editParams := map[string]any{"session_id": p.SessionID}
+		if keep := bytes.TrimSpace(edit.Keep); len(keep) > 0 && !bytes.Equal(keep, []byte("null")) {
+			editParams["keep"] = edit.Keep
+		}
+		out, err := call(method, editParams)
 		return out, err, true
 	case "session.queue.send_now":
 		if !caps.QueueSendNow || strings.Contains(p.SessionID, subagentSep) {
@@ -878,6 +902,27 @@ func runtimeAnswerFlag(answer json.RawMessage, flag string) bool {
 func isRPCError(err error) bool {
 	var e *rpc.Error
 	return errors.As(err, &e)
+}
+
+// unexpectedRuntimeSendErr reports whether a runtime session.send failure is an unexpected companion exception or
+// transport error rather than a coded RPC refusal or caller cancellation.
+func unexpectedRuntimeSendErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return !errors.Is(err, context.Canceled)
+	}
+	return re.Code == "" || re.Code == "internal"
+}
+
+func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
+	if h == nil || !unexpectedRuntimeSendErr(err) {
+		return
+	}
+	msg := textfmt.Clip(textfmt.OneLine(redactSecrets(err.Error())), 400)
+	n.logf("runtime %s %s failed (session=%s): %s", h.id(), method, sessionID, msg)
 }
 
 type runtimeItemsFlightKey struct {

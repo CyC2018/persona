@@ -22,12 +22,15 @@ func Build(in Input) assistantwire.TodoJourney {
 			State: in.Todo.LifecycleState, LastReviewedAt: in.Todo.LastReviewedAt, ReviewCount: in.Todo.ReviewCount,
 			ReviewAt: in.Todo.ReviewAt, ExpiresAt: in.Todo.ExpiresAt, ReviewIntervalSec: in.Todo.ReviewIntervalSec,
 		},
-		Graph: buildGraph(in),
+		Graph:            buildGraph(in),
+		AdaptiveVisual:   in.AdaptiveVisual,
+		FreshnessSignals: in.FreshnessSignals,
 		HistoryLimits: []assistantwire.TodoJourneyHistoryLimit{
 			assistantwire.TodoJourneyHistoryReopensLatestOnly,
 			assistantwire.TodoJourneyHistoryReviewsBounded,
 			assistantwire.TodoJourneyHistoryFieldEdits,
 			assistantwire.TodoJourneyHistoryRunOutcomes,
+			assistantwire.TodoJourneyHistoryRunActivity,
 			assistantwire.TodoJourneyHistoryTopologyCurrent,
 		},
 	}
@@ -110,7 +113,10 @@ func runCounts(agents []Agent) assistantwire.TodoJourneyRunCounts {
 		case !agent.ReleasedAt.IsZero():
 			out.Succeeded++ // Released without a start error is a cleanly completed run link, not a task-level acceptance claim.
 		default:
-			out.Active++
+			out.Unreleased++
+			if agent.ObservedActive {
+				out.Active++
+			}
 		}
 	}
 	return out

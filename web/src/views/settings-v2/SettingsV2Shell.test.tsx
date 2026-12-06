@@ -28,9 +28,10 @@ import { MODULE_SWITCH_KEY } from "../../core/module-switch";
 import { initI18n } from "../../i18n";
 import { loadPages } from "../../lib/lazy-page";
 import { clearBinding, getConfigured, isShortcutsHeld, resetAllBindings } from "../../lib/shortcuts";
+import { readSettingsFocusMode, writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { readSettingsScrollMode, writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { SURFACE_STYLE_KEY, TEXT_SIZE_KEY } from "../../ui/look";
-import { categoryLabel, detectModifiedCategories, groupLabel, V2_CATEGORIES, V2_GROUPS } from "./registry";
+import { categoryHint, categoryLabel, detectModifiedCategories, groupLabel, searchV2Settings, V2_CATEGORIES, V2_GROUPS } from "./registry";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -83,6 +84,7 @@ beforeEach(async () => {
   mediaState.reduced = false;
   localStorage.clear();
   writeSettingsScrollMode(false);
+  writeSettingsFocusMode(false);
   await initI18n("en");
   installMockObservers(1052);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(json({}))));
@@ -102,6 +104,7 @@ afterEach(async () => {
   resetAllBindings();
   localStorage.clear();
   writeSettingsScrollMode(false);
+  writeSettingsFocusMode(false);
   history.replaceState(null, "", "/settings");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -109,10 +112,10 @@ afterEach(async () => {
 });
 
 describe("Settings v2 information architecture", () => {
-  it.each(["en", "zh-Hans", "ja"])("keeps 4 balanced groups x 16 concise categories with zero compound labels or collisions in %s", async (lang) => {
+  it.each(["en", "zh-Hans", "ja"])("keeps 4 balanced groups x 18 concise categories with zero compound labels or collisions in %s", async (lang) => {
     await initI18n(lang);
     expect(V2_GROUPS).toHaveLength(4);
-    expect(V2_CATEGORIES).toHaveLength(16);
+    expect(V2_CATEGORIES).toHaveLength(18);
 
     const groupNames = new Set(V2_GROUPS.map((g) => groupLabel(g)));
     expect(groupNames.size).toBe(4);
@@ -120,16 +123,27 @@ describe("Settings v2 information architecture", () => {
     const catNames = new Set<string>();
     for (const cat of V2_CATEGORIES) {
       const label = categoryLabel(cat);
+      const hint = categoryHint(cat);
       expect(label).not.toMatch(/[&与]/);
+      expect(hint.length).toBeGreaterThan(0);
+      expect(hint).not.toBe(label);
       expect(groupNames.has(label), `collision with group name: ${label}`).toBe(false);
       expect(catNames.has(label), `duplicate category name: ${label}`).toBe(false);
       catNames.add(label);
     }
   });
+
+  it("routes v2 search queries for About me, Repositories, Skills, and Saved Prompts to their new homes", async () => {
+    await initI18n("zh-Hans");
+    expect(searchV2Settings("关于我").items).toContainEqual(expect.objectContaining({ category: "memory", anchor: "knows" }));
+    expect(searchV2Settings("仓库").items).toContainEqual(expect.objectContaining({ category: "repositories", anchor: "repositories" }));
+    expect(searchV2Settings("Skills").items).toContainEqual(expect.objectContaining({ category: "skills", anchor: "cli-skills" }));
+    expect(searchV2Settings("常用提示词").items).toContainEqual(expect.objectContaining({ category: "skills", anchor: "saved-prompts" }));
+  });
 });
 
 describe("Settings v2 shell behavior", () => {
-  it("sets data-settings-focused on [data-app-shell] while mounted and cleans up on unmount", async () => {
+  it("defaults focus mode OFF (no data-settings-focused or Back button), toggles ON with Back button, and cleans up on unmount", async () => {
     history.replaceState(null, "", "/settings?tab=appearance");
     await act(async () => {
       root.render(
@@ -140,17 +154,86 @@ describe("Settings v2 shell behavior", () => {
     });
     await flush();
 
-    expect(appShell.hasAttribute("data-settings-focused")).toBe(true);
+    // Default OFF: outer app sidebar stays visible, no redundant Back to Persona button in Settings sidebar.
+    expect(readSettingsFocusMode()).toBe(false);
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
     expect(host.querySelectorAll("[data-settings-nav-group]")).toHaveLength(4);
-    expect(host.querySelectorAll("[data-settings-v2-tab]")).toHaveLength(16);
-    expect(host.querySelector("[data-settings-back-home]")).not.toBeNull();
+    const navTabs = [...host.querySelectorAll<HTMLButtonElement>("[data-settings-v2-tab]")];
+    expect(navTabs).toHaveLength(18);
+    // Sidebar items expose each category's concise mental-model summary on hover (categoryHint, never repeating label).
+    for (const cat of V2_CATEGORIES) {
+      const tab = host.querySelector<HTMLButtonElement>(`[data-settings-v2-tab="${cat.id}"]`)!;
+      expect(tab.getAttribute("title")).toBe(categoryHint(cat));
+      expect(tab.querySelector("span[title]")).toBeNull();
+    }
+    expect(host.querySelector("[data-settings-back-home]")).toBeNull();
     expect(host.querySelector("[data-settings-search-input]")).not.toBeNull();
     expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Appearance");
+
+    const focusToggle = host.querySelector<HTMLButtonElement>("[data-settings-focus-mode-toggle]");
+    expect(focusToggle).not.toBeNull();
+    expect(focusToggle!.getAttribute("aria-pressed")).toBe("false");
+
+    // Toggle focus mode ON: sets data-settings-focused and reveals Back to Persona button.
+    await act(async () => focusToggle!.click());
+    await flush();
+    expect(readSettingsFocusMode()).toBe(true);
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(true);
+    expect(focusToggle!.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector("[data-settings-back-home]")).not.toBeNull();
+
+    // Toggle focus mode OFF: removes data-settings-focused and hides Back to Persona again.
+    await act(async () => focusToggle!.click());
+    await flush();
+    expect(readSettingsFocusMode()).toBe(false);
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
+    expect(host.querySelector("[data-settings-back-home]")).toBeNull();
+
+    // Turning ON then unmounting always removes data-settings-focused cleanly.
+    await act(async () => focusToggle!.click());
+    await flush();
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(true);
 
     act(() => root.unmount());
     expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
     // Re-create root so afterEach unmount stays clean.
     root = createRoot(host);
+  });
+
+  it("never sets data-settings-focused on mobile even when focus mode preference is enabled", async () => {
+    mediaState.phone = true;
+    writeSettingsFocusMode(true);
+    history.replaceState(null, "", "/settings?tab=appearance");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
+    expect(host.querySelector("[data-settings-focus-mode-toggle]")).toBeNull();
+  });
+
+  it("shows right-rail TOC on 2-3 group pages (Shortcuts) at non-fullscreen desktop width (840px)", async () => {
+    installMockObservers(840);
+    history.replaceState(null, "", "/settings?tab=shortcuts");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
+    const rail = host.querySelector('[data-settings-toc="rail"]');
+    expect(rail).not.toBeNull();
+    const tocItems = [...rail!.querySelectorAll("button")].map((b) => b.textContent);
+    expect(tocItems.length).toBeGreaterThanOrEqual(2);
   });
 
   it("renders polished Appearance controls, auto-registers SSOT right-rail TOC, and supports ?safe_ui=1", async () => {
@@ -218,7 +301,7 @@ describe("Settings v2 shell behavior", () => {
     expect(filterBtn.getAttribute("aria-pressed")).toBe("true");
     const filteredTabs = [...host.querySelectorAll<HTMLElement>("[data-settings-v2-tab]")].map((el) => el.dataset.settingsV2Tab);
     expect(filteredTabs).toContain("appearance");
-    expect(filteredTabs.length).toBeLessThan(16);
+    expect(filteredTabs.length).toBeLessThan(18);
   });
 
   it("defaults to paginated mode and lazily mounts sections in optional continuous-scroll mode", async () => {
@@ -247,7 +330,7 @@ describe("Settings v2 shell behavior", () => {
     const stream = host.querySelector("[data-settings-v2-stream]");
     expect(stream).not.toBeNull();
     expect(host.querySelectorAll("[data-settings-v2-stream-group]")).toHaveLength(4);
-    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(16);
+    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(18);
 
     // Progressive mounting: only initial category ('appearance') is mounted; off-screen 'shortcuts' stays placeholder
     expect(host.querySelector('[data-settings-v2-stream-section="appearance"]')?.getAttribute("data-settings-v2-mounted")).toBe("true");
@@ -450,7 +533,7 @@ describe("Settings v2 shell behavior", () => {
 
     // Filter turns off automatically, hidden section mounts in the DOM, and sidebar highlights shortcuts.
     expect(host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("false");
-    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(16);
+    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(18);
     expect(host.querySelector('[data-settings-v2-stream-section="shortcuts"]')?.getAttribute("data-settings-v2-mounted")).toBe("true");
     expect(host.querySelector('[data-settings-v2-tab="shortcuts"]')?.getAttribute("aria-current")).toBe("page");
   });

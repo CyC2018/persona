@@ -51,7 +51,7 @@ Code: `server/internal/extension/secret_refs.go`, `server/internal/extmgr/secret
 
 ## Launcher keys
 
-Code: `server/internal/assistant/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
+Code: `server/internal/assistant/models/launcher_secrets.go`, `server/internal/extmgr/secret_kept.go`. Feature `launcher_secret_references` in hello.
 
 - **Saving**: a Persona-managed model provider's key (`api_key_reference`) and a computer's own key for it (`machine_key_references: {"<machine id>": "<reference>" or ""}`) on `POST` / `PUT /api/v1/launchers` ([launchers.md](../integrations/launchers.md) "API"). A key and a reference for the same key at once: 400. Refused (400) like an extension secret's: text that is not a reference, and a scheme no enabled extension supplies; a reference new to that key must also resolve now, so a typo fails the save with the provider's words (one the key already is answers from what is kept, below). A key given later replaces it.
 - **Stored** sealed in the same field a key would be (`key_sealed`), behind the same marker, so no setting changes shape. Saving it is the owner's standing approval to use the value for that provider; it ends when the key is replaced or the provider is deleted, or the secret provider extension is switched off or removed.
@@ -106,7 +106,9 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   not connect, or a node without `secret_env`, is refused before the card. Only a resident node (Persona Link, `personad node
   --attach`) announces `secret_env`: one that serves a single connection (`--stdio`) would forget what it hides when that
   connection ends while its Agents still run. The refusal says which case applies and what fixes it (`secretNodeMissing`):
-  the computer is offline; it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
+  the computer is offline; the hub's connection has not reached its resident node yet (the node announced
+  `resident_pending_v1`: nothing to install, the connection moves to it by itself once it runs, on a Mac after the desktop
+  sign-in, #24268); it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
   `scripts/deploy/node-launchd.sh install`, then reconnect it); or its resident node is older (update it). Browser and app
   fills answer the same way, and `machines_list` gives each computer `secret_fill`: `true`, or `false` with that reason.
 - **A one-time ticket**: the node keeps the values in memory for at most 2 minutes under a random ticket; the start carries

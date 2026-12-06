@@ -14,6 +14,24 @@ type TodoJourneyBlockerKind string
 type TodoJourneyPRState string
 type TodoJourneyLifecycleState string
 type TodoJourneyNodeStatus string
+type TodoJourneyWaitingKind string
+
+const (
+	TodoJourneyWaitingNone          TodoJourneyWaitingKind = ""
+	TodoJourneyWaitingOwnerDecision TodoJourneyWaitingKind = "owner_decision"
+	TodoJourneyWaitingOwnerAction   TodoJourneyWaitingKind = "owner_action"
+	TodoJourneyWaitingExternal      TodoJourneyWaitingKind = "external"
+)
+
+// Valid reports whether k matches the persisted waiting-kind contract enforced by db.ValidateTodoWaitingKind.
+func (k TodoJourneyWaitingKind) Valid() bool {
+	switch k {
+	case TodoJourneyWaitingNone, TodoJourneyWaitingOwnerDecision, TodoJourneyWaitingOwnerAction, TodoJourneyWaitingExternal:
+		return true
+	default:
+		return false
+	}
+}
 
 const (
 	TodoJourneyLifecycleActive           TodoJourneyLifecycleState = "active"
@@ -25,15 +43,17 @@ const (
 // TodoJourneyInput is the pure manager-to-projection snapshot seam. Only TodoJourney is served by the HTTP route.
 // Todo and Neighbors decode from the manager's existing DTOs; the adapter fills lifecycle columns explicitly from db.TodoRow.
 type TodoJourneyInput struct {
-	Todo       TodoJourneyTodo
-	Queue      []TodoJourneyQueueItem
-	Blockers   []TodoJourneyBlocker
-	Recovery   *TodoJourneyRecovery
-	Decisions  []TodoJourneyDecision
-	Neighbors  []TodoJourneyTodo // visible one-hop neighbors only
-	Now        time.Time
-	AskWaiting bool // a current independent todo_ask/todo_od decision card, even when Supervision is nil
-	AskAskedAt time.Time
+	Todo             TodoJourneyTodo
+	Queue            []TodoJourneyQueueItem
+	Blockers         []TodoJourneyBlocker
+	Recovery         *TodoJourneyRecovery
+	Decisions        []TodoJourneyDecision
+	Neighbors        []TodoJourneyTodo // visible one-hop neighbors only
+	Now              time.Time
+	AskWaiting       bool // a current independent todo_ask/todo_od decision card, even when Supervision is nil
+	AskAskedAt       time.Time
+	AdaptiveVisual   *TodoAdaptiveVisual
+	FreshnessSignals []TodoJourneyFreshnessSignal
 }
 
 type TodoJourneyTodo struct {
@@ -58,10 +78,15 @@ type TodoJourneyTodo struct {
 	Stage             string                    `json:"stage"`
 	StageKind         TodoJourneyStageKind      `json:"stage_kind"`
 	StageDone         bool                      `json:"stage_done"`
+	Phase             TaskPhase                 `json:"phase,omitempty"`
+	WaitState         *TaskWaitState            `json:"wait_state,omitempty"`
+	WaitingKind       TodoJourneyWaitingKind    `json:"waiting_kind,omitempty"`
+	WaitingOn         string                    `json:"waiting_on,omitempty"`
 	Agents            []TodoJourneyAgent        `json:"agents"`
 	Supervision       *TodoJourneySupervision   `json:"supervision"`
 	PRStatus          *TodoJourneyPRStatus      `json:"pr_status"`
 	OtherPRs          []TodoJourneyPRStatus     `json:"other_prs"`
+	ExternalRun       *TodoExternalRun          `json:"external_run"`
 	LifecycleState    TodoJourneyLifecycleState `json:"-"`
 	LastReviewedAt    time.Time                 `json:"-"`
 	ReviewCount       int                       `json:"-"`
@@ -78,6 +103,8 @@ type TodoJourneyAgent struct {
 	DismissedAt time.Time        `json:"dismissed_at,omitzero"`
 	Title       string           `json:"title"`
 	StartError  TodoJourneyError `json:"start_error"`
+	// ObservedActive is manager-only evidence from the current session read, never decoded from a client DTO.
+	ObservedActive bool `json:"-"`
 }
 
 type TodoJourneySupervision struct {
@@ -88,8 +115,9 @@ type TodoJourneySupervision struct {
 }
 
 type TodoJourneyParked struct {
-	Reason    string `json:"reason"`
-	WaitingOn string `json:"waiting_on"`
+	Reason    string    `json:"reason"`
+	WaitingOn string    `json:"waiting_on"`
+	Until     time.Time `json:"until,omitzero"`
 }
 
 type TodoJourneyReview struct {
@@ -104,6 +132,7 @@ type TodoJourneyReview struct {
 	WhyOwner  string    `json:"why_owner"`
 	Link      string    `json:"link"`
 	UserCheck bool      `json:"user_check"`
+	Until     time.Time `json:"until,omitzero"`
 	RecheckAt time.Time `json:"recheck_at"`
 	RestateAt time.Time `json:"restate_at"`
 }

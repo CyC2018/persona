@@ -1,7 +1,7 @@
 // The file viewer (docs/apple/ios.md "File viewer"): one file or folder on a machine, read through the hub. Markdown
 // rendered (or its source), code with line numbers and a little coloring, JSON indented, images, PDFs, folders.
 // Text files come a page (2 MB) at a time; only the lines on screen are rendered, so big files stay smooth.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
@@ -22,7 +22,7 @@ import {
 } from "../../../lib/files";
 import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token } from "../../../lib/files-syntax";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
-import { codeQuote, rangeLabel, relativeTo } from "../../../lib/comments";
+import { codeQuote, rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
 import { useQuotes } from "../../../lib/drafts";
 import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
@@ -43,9 +43,14 @@ import { MediaPlayer } from "../../../ui/Media";
 import { NotebookView } from "./NotebookView";
 import { SheetLoader } from "./SheetLoader";
 import { editProblem, FileEdit } from "./FileEdit";
+import { FILE_ARCHIVE_FEATURE, isArchiveFile } from "./archive";
 import { FILE_WRITE_FEATURE } from "../../../lib/file-ops";
 import { hubHas, useStore } from "../../../lib/store";
 import { formatNumber, t } from "../../../i18n";
+import { snapshotRevision } from "../../../lib/text-digest";
+import { findMarkdownRange, revealMarkdownRange } from "./markdown-anchor";
+
+const LazyArchiveView = lazy(() => import("./ArchiveView").then((m) => ({ default: m.ArchiveView })));
 
 const LH = 20; // px per code line
 const PAD = 8; // px above the first line
@@ -83,6 +88,7 @@ export interface FileDoc {
   text: string;
   /** Where the next page starts; 0: no further page is available. */
   next: number;
+  complete: boolean;
   loadingMore: boolean;
   more: () => Promise<boolean>;
   /** A bounded preview: a cap may return a prefix explicitly marked incomplete. Other failures reject. */
@@ -200,7 +206,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
     setReloads((n) => n + 1);
   }, [s]);
   const text = useMemo(() => s.pages.join(""), [s.pages]);
-  return { file: s.file, error: s.error, missing: s.missing, changed: s.changed, pageError: s.pageError, text, next: s.next, loadingMore: !!s.pending, more, read, all, reload };
+  return { file: s.file, error: s.error, missing: s.missing, changed: s.changed, pageError: s.pageError, text, next: s.next, complete: s.complete, loadingMore: !!s.pending, more, read, all, reload };
 }
 
 // ── the viewer ────────────────────────────────────────────
@@ -218,6 +224,7 @@ export function FileView({
   cwd,
   line,
   lineTo,
+  markdown,
   leading,
   readOnly,
   onBack,
@@ -233,6 +240,7 @@ export function FileView({
   line?: number;
   /** The last line of the range marked, when it is one. */
   lineTo?: number;
+  markdown?: MarkdownAnchor;
   /** Optional leading control in the header (e.g. directory tree toggle in the File Workbench). */
   leading?: React.ReactNode;
   /** Suppresses edit, Show in Files, and line comments while keeping reads and downloads available. */
@@ -248,8 +256,11 @@ export function FileView({
   const kind = f ? viewKind(f) : null;
   const [mode, setMode] = useState<Mode>(line ? "source" : "rendered");
   const [saving, setSaving] = useState(false);
+  const features = useStore((s) => s.features);
   // Edit (#5829): text files up to 1 MB read whole, where the hub writes files
-  const canWrite = !readOnly && hubHas(useStore((s) => s.features), FILE_WRITE_FEATURE);
+  const canWrite = !readOnly && hubHas(features, FILE_WRITE_FEATURE);
+  const canPreviewArchive = hubHas(features, FILE_ARCHIVE_FEATURE);
+  const isArchive = Boolean(f && kind === "binary" && isArchiveFile(f.name, f.mime));
   const [editing, setEditing] = useState(false);
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
 
@@ -413,9 +424,17 @@ export function FileView({
         }
       />
     );
-    if (kind !== "binary") body = <ModuleFilePreview key={f.path} kind={kind} mid={mid} cwd={cwd} file={f} onDownload={download}>{body}</ModuleFilePreview>;
+    if (kind !== "binary") {
+      body = <ModuleFilePreview key={f.path} kind={kind} mid={mid} cwd={cwd} file={f} onDownload={download}>{body}</ModuleFilePreview>;
+    } else if (canPreviewArchive && isArchive) {
+      body = (
+        <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loading label={t("session-files-fileview.reading")} /></div>}>
+          <LazyArchiveView key={f.path} mid={mid} cwd={cwd} file={f} onDownload={download} fallback={body} />
+        </Suspense>
+      );
+    }
   } else if (kind === "markdown" && mode === "rendered") {
-    body = <MarkdownView doc={doc} file={f} mid={mid} onOpenPath={onOpenPath} comment={comment} />;
+    body = <MarkdownView doc={doc} file={f} mid={mid} onOpenPath={onOpenPath} comment={comment} jump={markdown} />;
   } else {
     const shown = kind === "json" && mode === "rendered" && json?.pretty != null ? json.pretty : doc.text;
     const note =
@@ -457,13 +476,14 @@ export function FileView({
       {onBack ? (
         <BackHeader title={name} subtitle={where} leading={leading} actions={actions} onBack={onBack} onClose={onClose} />
       ) : (
-        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : "read"} title={name} subtitle={where} leading={leading} actions={actions} onClose={onClose} />
+        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : isArchive ? "archive" : "read"} title={name} subtitle={where} leading={leading} actions={actions} onClose={onClose} />
       )}
       <div className="flex min-h-0 flex-1 flex-col" key={path}>
         {doc.pageError && !doc.changed && (kind !== "sheet" || mode === "source") && <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-xs text-ink-2">
           <span className="min-w-0 flex-1">{t("session-files-fileview.more_failed", { error: doc.pageError })}</span>
           <Button icon="retry" busy={doc.loadingMore} onClick={() => { if (wantAll) void all(cap).catch(() => {}); else void doc.more(); }}>{t("session-files-fileview.retry")}</Button>
         </div>}
+        {markdown && f && kind !== "markdown" && <MarkdownJumpNotice />}
         {body}
       </div>
     </>
@@ -650,10 +670,45 @@ function machineImage(mid: string, path: string): Promise<string | null> {
   return p;
 }
 
-function MarkdownView({ doc, file, mid, onOpenPath, comment }: { doc: FileDoc; file: FileContent; mid: string; onOpenPath: (p: string) => void; comment?: FileCommentTarget }) {
+const MARKDOWN_JUMP_BYTES = 8 << 20;
+
+function MarkdownJumpNotice() {
+  return <div role="status" className="px-5 py-2 text-xs text-ink-2">{t("session-files-fileview.markdown_anchor_lost")}</div>;
+}
+
+function MarkdownView({ doc, file, mid, onOpenPath, comment, jump }: {
+  doc: FileDoc; file: FileContent; mid: string; onOpenPath: (p: string) => void; comment?: FileCommentTarget; jump?: MarkdownAnchor;
+}) {
   const chunks = useMemo(() => markdownChunks(simplifyHTML(doc.text)), [doc.text]);
   const box = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const { text, complete, next, all, pageError } = doc;
+  const selection = useMemo(() => ({ root: box, text, complete, revision: file.revision }), [text, complete, file.revision]);
+  const [lost, setLost] = useState(false);
+  useLayoutEffect(() => {
+    const root = box.current;
+    const scroll = scroller.current;
+    if (!jump || !root || !scroll) return;
+    let active = true;
+    let clear: (() => void) | undefined;
+    const locate = (revision: string | undefined) => {
+      if (!active) return;
+      const sameFile = jump.mid === mid && jump.path === file.path;
+      const range = sameFile ? findMarkdownRange(root, jump, revision, complete) : null;
+      if (range) {
+        clear = revealMarkdownRange(scroll, range);
+        setLost(false);
+      } else if (sameFile && next && file.size <= MARKDOWN_JUMP_BYTES && !pageError) {
+        // A prefix cannot prove uniqueness; let the file's paged reader finish before matching again.
+        void all(MARKDOWN_JUMP_BYTES).catch(() => { if (active) setLost(true); });
+      } else {
+        setLost(true);
+      }
+    };
+    if (complete && jump.revision?.startsWith("sha256:")) void snapshotRevision(text).then(locate);
+    else locate(file.revision);
+    return () => { active = false; clear?.(); };
+  }, [jump, mid, file.path, file.revision, file.size, text, complete, next, all, pageError]);
   const base = dirName(file.path);
   const openFile = useCallback((ref: string) => {
     const path = resolveRef(base, ref);
@@ -682,28 +737,33 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment }: { doc: FileDoc; f
   };
 
   return (
-    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onClick={click} data-testid="file-markdown">
-      <div ref={box} className="mx-auto flex max-w-[760px] flex-col gap-4 px-5 py-5 sm:px-7">
-        <MarkdownFileLinks.Provider value={openFile}>
-          {chunks.map((c, i) => (
-            <div key={i} style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
-              <Markdown text={c} />
-            </div>
-          ))}
-        </MarkdownFileLinks.Provider>
-        {doc.next > 0 && (
-          <div className="flex items-center gap-3 pt-2">
-            <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
-              {t("session-files-fileview.load_more")}
-            </Button>
-            <span className="text-[11.5px] whitespace-nowrap text-ink-3">
-              {t("session-files-fileview.read_progress", { read: bytes(doc.next), size: bytes(file.size) })}
-            </span>
+    <>
+      {lost && <MarkdownJumpNotice />}
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto" onClick={click} data-testid="file-markdown">
+        <div className="mx-auto flex max-w-[760px] flex-col gap-4 px-5 py-5 sm:px-7">
+          <div ref={box} className="contents">
+            <MarkdownFileLinks.Provider value={openFile}>
+              {chunks.map((c, i) => (
+                <div key={i} data-markdown-chunk style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
+                  <Markdown text={c} />
+                </div>
+              ))}
+            </MarkdownFileLinks.Provider>
           </div>
-        )}
+          {doc.next > 0 && (
+            <div className="flex items-center gap-3 pt-2">
+              <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
+                {t("session-files-fileview.load_more")}
+              </Button>
+              <span className="text-[11.5px] whitespace-nowrap text-ink-3">
+                {t("session-files-fileview.read_progress", { read: bytes(doc.next), size: bytes(file.size) })}
+              </span>
+            </div>
+          )}
+        </div>
+        {comment && <FileSelection view={scroller} file={comment} markdown={selection} />}
       </div>
-      {comment && <FileSelection view={scroller} file={comment} />}
-    </div>
+    </>
   );
 }
 

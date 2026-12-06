@@ -18,13 +18,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is a progress's host: TriageHost's base, database and models, ReadModel as the reading model (nil: none set
-// up), the main chat on Main, Away as the module's stored setting, and the conversations, cards, archives and
-// closings it was asked for. StartErr fails the conversation's start; OnCard, when set, hears each card drawn.
+// up), the main chat on Main, Away as the module's stored setting, the tasks' to-do views (SetView; FailViews fails their
+// read), and the conversations, cards, archives and closings it was asked for. StartErr fails the conversation's start;
+// OnCard, when set, hears each card drawn.
 type Host struct {
 	*ownerwordstest.TriageHost
 	ReadModel *ai.Client
@@ -36,10 +38,14 @@ type Host struct {
 	settings *platformtest.MemStore
 	mu       sync.Mutex
 	started  []Started
+	pinned   map[string]string // conversation → its pinned card
+	steps    []string
 	cards    map[string]*Card
 	order    []string
 	archived []string
 	closed   []string
+	views    map[string]assistantwire.TodoSummary
+	viewsErr error
 }
 
 // Started is a run's conversation as it was started: its first message, the source it is marked with, its title, and
@@ -109,6 +115,11 @@ func (h *Host) ShowCard(_ context.Context, machine, conversation, id string, v w
 	}
 	h.mu.Lock()
 	h.cards[id] = &Card{Machine: machine, Conversation: conversation, Views: []wire.View{v}}
+	if h.pinned == nil {
+		h.pinned = map[string]string{}
+	}
+	h.pinned[conversation] = id
+	h.steps = append(h.steps, "show "+id)
 	h.order = append(h.order, id)
 	on := h.OnCard
 	h.mu.Unlock()
@@ -131,6 +142,7 @@ func (h *Host) DrawCard(_ context.Context, conversation, id string, v wire.View)
 	}
 	c.Views = append(c.Views, v)
 	version := int64(len(c.Views))
+	h.steps = append(h.steps, "draw "+id)
 	on := h.OnCard
 	h.mu.Unlock()
 	if on != nil {
@@ -160,6 +172,39 @@ func (h *Host) CloseTask(_ context.Context, id string) error {
 
 func (h *Host) AwaySetting(context.Context) []byte { return h.Away }
 
+// SetView makes task id's to-do view the one in phase and section, as the To-dos list would have it now.
+func (h *Host) SetView(id string, phase assistantwire.TodoPhase, section assistantwire.TodoListSection) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.views == nil {
+		h.views = map[string]assistantwire.TodoSummary{}
+	}
+	h.views[id] = assistantwire.TodoSummary{Phase: phase, Section: section}
+}
+
+// FailViews makes every read of the tasks' views fail with err from now on (nil: they are read again).
+func (h *Host) FailViews(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.viewsErr = err
+}
+
+// TaskViews are the views set of ids (SetView); FailViews fails them.
+func (h *Host) TaskViews(_ context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.viewsErr != nil {
+		return nil, h.viewsErr
+	}
+	out := map[string]assistantwire.TodoSummary{}
+	for id := range ids {
+		if v, ok := h.views[id]; ok {
+			out[id] = v
+		}
+	}
+	return out, nil
+}
+
 // Conversations are the run conversations started, in order.
 func (h *Host) Conversations() []Started {
 	h.mu.Lock()
@@ -183,6 +228,20 @@ func (h *Host) Cards() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.order)
+}
+
+// Pinned is conversation's pinned card ("" for none): the newest the progress showed, as the database keeps it.
+func (h *Host) Pinned(conversation string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.pinned[conversation]
+}
+
+// Steps are the cards shown and drawn, in order ("show <id>", "draw <id>").
+func (h *Host) Steps() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.steps)
 }
 
 // Archived are the run conversations archived, in order; Closed the tasks closed.

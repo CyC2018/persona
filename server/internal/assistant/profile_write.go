@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -87,7 +88,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.LabsSeen != nil {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) == nil && len(fields) == 1 {
-			if err := settings.PutLabsSeen(ctx, settingsHost{s}, labsSeen); err != nil {
+			if err := settings.PutLabsSeen(ctx, settingsHost{s, s}, labsSeen); err != nil {
 				writeSettingsSaveError(w, err)
 			} else {
 				apierr.WriteJSON(w, s.view(ctx, false))
@@ -105,14 +106,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-schedule.bad_permission_mode", i18n.Args{"mode": strconv.Quote(in.DefaultPermissionMode)}))
 		return
 	}
-	if (in.Permission != nil || in.WorkGuide != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
+	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.TodosV2 != nil || in.RestartAutoResume != nil ||
 		in.TasksKernel.isSet() || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
 		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
-		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil) && !s.explicitSettingsTarget(w, r) {
+		in.MemoryDreaming != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil) && !s.explicitSettingsTarget(w, r) {
 		return
 	}
 	if err := settings.ValidateVisualAnswers(in.VisualAnswersDensityRaw, in.ExpectedVisualAnswersDensity, &in.VisualAnswersDensity); err != nil {
@@ -373,10 +374,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Launcher != "" {
-		rec, err := s.modelRecord(ctx, "assistant")
+		rec, err := s.models().ModelRecord(ctx, "assistant")
 		if err == nil {
-			rec.Binding = mergeModel(rec.Binding, ModelBinding{Provider: "launcher." + in.Launcher})
-			err = s.saveModel(ctx, "assistant", rec)
+			rec.Binding = models.MergeModel(rec.Binding, ModelBinding{Provider: "launcher." + in.Launcher})
+			err = s.models().SaveModel(ctx, "assistant", rec)
 		}
 		if err != nil {
 			apierr.Write(w, http.StatusInternalServerError, err)
@@ -469,6 +470,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ApprovalPlainExplain != nil {
 			v.ApprovalPlainExplain = in.ApprovalPlainExplain
 		}
+		if in.PromptWorkerSlim != nil {
+			v.PromptWorkerSlim = in.PromptWorkerSlim
+		}
 		if in.ApprovalMirrorMain != nil {
 			v.ApprovalMirrorMain = in.ApprovalMirrorMain
 		}
@@ -531,6 +535,20 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			n := *in.MaxReworkRounds
 			v.MaxReworkRounds = &n
 		}
+		if in.SentinelRecovery != nil {
+			b := *in.SentinelRecovery
+			v.SentinelRecovery = &b
+		}
+		if in.SentinelRecoveryMaxNudges != nil {
+			n := *in.SentinelRecoveryMaxNudges
+			if n < 1 {
+				n = 1
+			}
+			if n > 3 {
+				n = 3
+			}
+			v.SentinelRecoveryMaxNudges = &n
+		}
 		if in.AutopullIdleDirections != nil {
 			b := *in.AutopullIdleDirections
 			v.AutopullIdleDirections = &b
@@ -569,6 +587,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.WorkGuide != nil {
 			guideChanged = v.workGuideOn() != *in.WorkGuide
 			v.WorkGuide = in.WorkGuide
+		}
+		if in.PromptRuntimeSlim != nil {
+			v.PromptRuntimeSlim = in.PromptRuntimeSlim
 		}
 		if in.TasksKernel.isSet() {
 			v.TasksKernel = in.TasksKernel
@@ -730,6 +751,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.SupervisionTriage != nil {
 			v.SupervisionTriage = in.SupervisionTriage
 		}
+		if in.PromptContextDedup != nil {
+			v.PromptContextDedup = in.PromptContextDedup
+		}
 		if in.AutoSupervisionMode != "" {
 			// The mode wins over the older switch in the same body, and keeps it in step for older readers.
 			on := in.AutoSupervisionMode != supervisionModeOff
@@ -770,7 +794,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if labsSeenChanged {
-		settings.PublishLabsSeen(ctx, settingsHost{s}, saved.LabsSeen)
+		settings.PublishLabsSeen(ctx, settingsHost{s, s}, saved.LabsSeen)
 	}
 	settingsV2Changed := saved.SettingsV2.enabled() != beforeTodoSettings.SettingsV2.enabled()
 	if guideChanged || settingsV2Changed || saved.tasksKernelOn() != beforeTodoSettings.tasksKernelOn() {
@@ -814,8 +838,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.transcriptionReadinessChanged() // named again: probed again (the answer stands meanwhile)
 	}
 	if after := s.settings(ctx).Dashboards; in.Dashboards != nil && (before.Dashboards != nil && *before.Dashboards) != (after != nil && *after) {
-		s.pagesListChanged(ctx) // the sidebar's Dashboards come or go (pages_events.go)
-		s.mcpChanges.Notify()   // and the page tool with them, in every open conversation's list (pages_tool.go)
+		s.viewsComp().PagesListChanged(ctx) // the sidebar's Dashboards come or go (views/pages_events.go)
+		s.mcpChanges.Notify()               // and the page tool with them, in every open conversation's list (views/pages_tool.go)
 	}
 	if in.Main != "" && in.Main != "-" && in.Main != before.Main {
 		if before.Main != "" {
@@ -864,7 +888,7 @@ func (s *Service) runtimeAssistantLauncher(ctx context.Context, machine, launche
 	var res struct {
 		Launchers []proto.Launcher `json:"launchers"`
 	}
-	if err := s.cachedLauncherList(ctx, machine, launcherlist.ReadIn(""), &res); err != nil {
+	if err := s.models().CachedLauncherList(ctx, machine, launcherlist.ReadIn(""), &res); err != nil {
 		return false
 	}
 	return slices.ContainsFunc(res.Launchers, func(l proto.Launcher) bool { return l.Name == launcher && l.Assistant })

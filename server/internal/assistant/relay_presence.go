@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,10 +16,8 @@ import (
 // main conversation and leader conversations alike; they are the manager's, and the queue (assistant.relay) keeps
 // its shape.
 //
-// On top of the presence window stands the owner-turn gate (#6394): when the owner sends a message, every queued
-// message waits for the whole of the round that starts for them, not only for the fixed presence window and whatever
-// rank it carries. The gate ends when a session list shows the conversation stopped after showing it working, and on
-// safety limits when the list says nothing.
+// The owner-turn gate (#6394) gives the owner's input priority for the round it starts. The gate ends when a session
+// list shows the conversation stopped after showing it working, and on safety limits when the list says nothing.
 
 var (
 	// ownerPresentFor is how long after the owner's last message in a conversation nothing from the system is
@@ -104,6 +103,29 @@ func anyDecision(list []superviseSignal) bool {
 	return slices.ContainsFunc(list, func(g superviseSignal) bool { return g.waitsOnDecision() })
 }
 
+func (msg relayMsg) failedStartWake() bool {
+	if msg.Tool != superviseTool || !msg.Urgent {
+		return false
+	}
+	signals, ok := decodeDigestSignals(msg.Signals)
+	return ok && slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.Kind == sigFailed })
+}
+
+// relayKind is what a queued message counts as in the availability metrics (availability/availability.go): its message
+// source, else a notice.
+func relayKind(msg relayMsg) string {
+	if src := msg.source(); src != nil {
+		return src.Kind
+	}
+	return roundNotice
+}
+
+// queuedAs is msg taking queued message old's place: it has waited since old was queued.
+func (msg relayMsg) queuedAs(old relayMsg) relayMsg {
+	msg.QueuedAt, msg.Depth = old.QueuedAt, old.Depth
+	return msg
+}
+
 // replacing is msg taking queued message old's place at now. It has waited since old was queued (queuedAs), so a
 // message replaced again and again still comes to the end of its hold and its queue wait is the whole wait. One that
 // only now waits on a decision counts its relayDecisionMax from now: it starts with the decision, not with the
@@ -145,11 +167,9 @@ func (msg relayMsg) queuedSince() time.Time {
 // own answer on a card asked without waiting (relayMsg.Owner, #4928): the hold keeps the system out of the owner's
 // way, and that answer is the owner speaking.
 //
-// While the conversation is on the owner's round (ownerTurns, #6394) every queued message waits whatever its rank,
-// even one that waits on a decision: the owner's own message always goes before the queue. The gate releases when a
-// session list shows the round ended (ownerRoundsSeen), or on its safety limits if the list never shows the round
-// working or never shows it stop. Once the owner's round ends, queued extension events (extensionEventTool) do not
-// wait out the post-turn ownerPresentFor window, matching direct delivery when the conversation is idle (#18288).
+// The owner's own message goes before the queue. Failed-start wakes may use the companion's queue when its status
+// becomes uncertain after work started. After the owner-turn gate releases, failed-start wakes and extension events
+// can go in during the presence window.
 func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Duration {
 	if wait := msg.Due.Sub(now); !msg.Due.IsZero() && wait > 0 {
 		return wait // past the relay rate: it waits for the window (#10400)
@@ -163,6 +183,11 @@ func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Dura
 			limit = turn.at.Add(ownerTurnMax)
 		}
 		if wait := limit.Sub(now); wait > 0 {
+			// A lagging Antigravity summary can leave the owner gate armed after the turn ended.
+			// The companion wakes if idle and enqueues a non-steering send behind any active turn.
+			if turn.agyStatusUnknown && msg.failedStartWake() {
+				return 0
+			}
 			return wait
 		}
 		// The safety limit is authoritative: an expired gate releases at once and does not fall back onto the
@@ -174,7 +199,7 @@ func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time) time.Dura
 		return 0
 	}
 	spoke, ok := b.st.Spoke[to]
-	if !ok {
+	if !ok || msg.failedStartWake() {
 		return 0
 	}
 	until := spoke.Add(ownerPresentFor)
@@ -346,6 +371,8 @@ func (b *relayBook) ownerSpokeLocked(id string, now time.Time) {
 	}
 	turn := b.ownerTurns[id]
 	turn.at = now.UTC()
+	turn.workingSinceInput = false
+	turn.agyStatusUnknown = false
 	b.ownerTurns[id] = turn
 }
 
@@ -372,22 +399,25 @@ func (b *relayBook) ownerRoundsSeenLocked(list []proto.Session, now time.Time) {
 		}
 	}
 	for i := range list { // by index: a range value copies every (large) session it passes
-		id, status := list[i].SessionID, list[i].Status
+		c := &list[i]
+		id, status := c.SessionID, c.Status
 		turn, ok := b.ownerTurns[id]
 		if !ok {
 			continue
 		}
 		switch {
 		case status == proto.StatusWorking:
-			if !turn.working {
-				turn.working = true
-				b.ownerTurns[id] = turn
-			}
+			turn.working = true
+			turn.workingSinceInput = true
 		case status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusInterrupted || status == proto.StatusOffline:
 			if turn.working || now.Sub(turn.at) > ownerTurnStartWait {
 				delete(b.ownerTurns, id)
+				continue
 			}
 		}
+		turn.agyStatusUnknown = turn.workingSinceInput && status == proto.StatusUnknown && !c.Starting &&
+			c.SourceKind == proto.SourceRuntime && c.SourceInstanceID == proto.HostAgy && c.Agent == "agy"
+		b.ownerTurns[id] = turn
 	}
 }
 
@@ -412,9 +442,9 @@ func (s *Service) ownersPresent(now time.Time) map[string]time.Time {
 // (present: ownersPresent) in the conversation it goes into: the one it came from, else its own. A run has a time
 // the owner set, so it waits relayDecisionMax past that time at most, as a message that waits on a decision does;
 // "Run now" is the owner's own and is not held (it does not come through runDue).
-func runHold(present map[string]time.Time, t Task, due, now time.Time) time.Duration {
+func runHold(present map[string]time.Time, t schedule.Task, due, now time.Time) time.Duration {
 	id := t.RunSessionID
-	if t.continuesSource() {
+	if t.ContinuesSource() {
 		id = t.SessionID
 	}
 	spoke, ok := present[id]

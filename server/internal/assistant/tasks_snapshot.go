@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -113,7 +114,7 @@ func snapshotFailedStartsWithConfig(failed []Todo, all []listedTodo, now time.Ti
 		}
 		return open
 	}
-	superseded := triageSupersededFailedStarts(all)
+	superseded := triageSupersededFailedStarts(all, now)
 	open := make(map[string]bool, len(failed))
 	for _, t := range failed {
 		l := listedTodo{Todo: t}
@@ -419,7 +420,7 @@ func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prom
 	if doing := strings.TrimSpace(last.Activity); doing != "" && (working || task.Last == "") {
 		task.Doing = clip(oneLine(doing), 80)
 		if working && last.ActivityAt != nil && now.Sub(*last.ActivityAt) >= time.Minute {
-			task.DoingFor = humanDuration(now.Sub(*last.ActivityAt))
+			task.DoingFor = schedule.HumanDuration(now.Sub(*last.ActivityAt))
 		}
 	}
 	for _, sa := range last.Subagents {

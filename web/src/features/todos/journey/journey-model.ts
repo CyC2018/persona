@@ -1,6 +1,6 @@
-import { t } from "../../../i18n";
+import { formatDate, t } from "../../../i18n";
 import { TODO_STAGES, todoStageIndex } from "../../../lib/todo-stage";
-import type { TodoJourney, TodoJourneyAction, TodoJourneyEvent, TodoJourneyProgress, TodoJourneyTarget } from "./journey-client";
+import type { TodoJourney, TodoJourneyAction, TodoJourneyEvent, TodoJourneyFreshnessSignal, TodoJourneyProgress, TodoJourneyTarget } from "./journey-client";
 
 export type JourneyTone = "accent" | "green" | "orange" | "red" | "muted";
 
@@ -98,6 +98,8 @@ export function journeyReasonText(reason: string): string {
     case "owner_decision_pending": return t("todo-journey.reason_decision");
     case "active_blocker": return t("todo-journey.reason_blocker");
     case "lifecycle_needs_recheck": return t("todo-journey.reason_needs_recheck");
+    case "supervision_parked": return t("todo-journey.reason_parked");
+    case "task_waiting": return t("todo-journey.reason_waiting");
     case "agent_running": return t("todo-journey.reason_running");
     case "start_failed": return t("todo-journey.reason_start_failed");
     case "execution_queued": return t("todo-journey.reason_queued");
@@ -108,6 +110,16 @@ export function journeyReasonText(reason: string): string {
   }
 }
 
+export function journeyWaitDetail(wait: TodoJourney["next_action"]["wait"]): string | undefined {
+  if (!wait) return undefined;
+  const parts = [wait.reason?.trim(), wait.target?.trim()].filter((value): value is string => Boolean(value));
+  if (wait.wake_at) {
+    const wake = new Date(wait.wake_at);
+    if (!Number.isNaN(wake.valueOf())) parts.push(t("todo-journey.wait_wake", { time: formatDate(wake, { dateStyle: "medium", timeStyle: "short" }) }));
+  }
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 export function journeyActionText(action: TodoJourneyAction): string {
   switch (action) {
     case "recipient_invalid": return t("todo-journey.action_recipient_invalid");
@@ -116,6 +128,7 @@ export function journeyActionText(action: TodoJourneyAction): string {
     case "answer_decision": return t("todo-journey.action_answer_decision");
     case "unblock": return t("todo-journey.action_unblock");
     case "recheck_stale": return t("todo-journey.action_recheck_stale");
+    case "review_wait": return t("todo-journey.action_review_wait");
     case "monitor_running": return t("todo-journey.action_monitor_running");
     case "start_or_plan": return t("todo-journey.action_start_or_plan");
     case "closed": return t("todo-journey.action_closed");
@@ -126,7 +139,7 @@ export function journeyActionText(action: TodoJourneyAction): string {
 export function journeyActionTone(action: TodoJourneyAction): JourneyTone {
   if (action === "recipient_invalid" || action === "expired") return "red";
   if (action === "answer_decision" || action === "unblock" || action === "recheck_stale") return "orange";
-  if (action === "closed") return "muted";
+  if (action === "closed" || action === "review_wait") return "muted";
   return "accent";
 }
 
@@ -151,12 +164,21 @@ export function journeyStageSteps(progress: TodoJourneyProgress): JourneyStageSt
   }));
 }
 
+/** Latest material fact only; no polling, recency inference or completion judgment is added in the client. */
+export function latestJourneyFreshnessSignal(journey: TodoJourney): TodoJourneyFreshnessSignal | undefined {
+  return [...(journey.freshness_signals ?? [])]
+    .filter((signal) => Number.isFinite(Date.parse(signal.material_changed_at)) && Number.isFinite(Date.parse(signal.observed_at)))
+    .sort((a, b) => Date.parse(b.material_changed_at) - Date.parse(a.material_changed_at) ||
+      Date.parse(b.observed_at) - Date.parse(a.observed_at) || a.source_kind.localeCompare(b.source_kind) ||
+      a.source_ref.localeCompare(b.source_ref))[0];
+}
+
 /** Visibility-only presentation rule for the zero-noise personal-todo case; it never chooses an action. */
 export function isMinimalJourney(journey: TodoJourney, personal: boolean, adaptiveVisual = false): boolean {
   const codes = new Set(journey.events.map((event) => event.code));
   return personal && !adaptiveVisual && journey.graph.edges.length === 0 && journey.progress.runs.total === 0 &&
     [...codes].every((code) => code === "created") &&
-    !["verify_work", "answer_decision", "unblock", "recheck_stale", "monitor_running"].includes(journey.next_action.action);
+    !["verify_work", "answer_decision", "unblock", "recheck_stale", "review_wait", "monitor_running"].includes(journey.next_action.action);
 }
 
 export function journeyTarget(target: TodoJourneyTarget): string | undefined {
@@ -164,6 +186,7 @@ export function journeyTarget(target: TodoJourneyTarget): string | undefined {
     case "verification": return "todo-verification";
     case "decision": return "todo-ask-panel";
     case "blockers": return "todo-detail-focus-banner";
+    case "wait": return "todo-detail-focus-chip-wait";
     case "agents": return "todo-current-agents";
     case "plan": return "todo-plan";
     default: return undefined;

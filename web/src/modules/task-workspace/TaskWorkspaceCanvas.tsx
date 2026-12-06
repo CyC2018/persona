@@ -4,11 +4,13 @@
 // breathable top tab bar and automatically scopes every tab to the selected direction.
 import { useCallback, useMemo, useState } from "react";
 import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
-import { formatDate, t } from "../../i18n";
-import { ago } from "../../lib/format";
+import { t } from "../../i18n";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
-import { Button, cx, IconButton, Loading } from "../../ui/atoms";
+import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { Segmented } from "../../views/assistant/parts";
+import { When } from "../../ui/When";
+import { TasksRailToggle } from "../../views/tasks/TasksRailToggle";
 import type {
   WorkspaceFilterOption,
   WorkspaceWriteConflict,
@@ -189,7 +191,7 @@ export function TaskWorkspaceCanvas({
     });
   }, []);
   const showDirectionKanban = !isDirectionScoped && activeTab === "overview" && overviewMode === "board";
-  const showRailToggle = Boolean(!onBack && onToggleRail && (showDirectionKanban || railCollapsed));
+  const showRailToggle = Boolean(!onBack && onToggleRail);
   const scopeTitle = isDirectionScoped
     ? directionLabel || directionFilter
     : t("task-workspace.scope_all");
@@ -271,17 +273,11 @@ export function TaskWorkspaceCanvas({
               </Button>
             )}
             {showRailToggle && onToggleRail && (
-              <button
-                type="button"
-                data-testid="tw-toggle-rail"
-                aria-label={t(railCollapsed ? "task-workspace.expand_sidebar" : "task-workspace.collapse_sidebar")}
-                title={t(railCollapsed ? "task-workspace.expand_sidebar" : "task-workspace.collapse_sidebar")}
-                aria-pressed={railCollapsed}
-                onClick={onToggleRail}
-                className="tw-rail-toggle-btn touch-hit"
-              >
-                <Icon name="sidebar" size={15} />
-              </button>
+              <TasksRailToggle
+                collapsed={railCollapsed}
+                onToggle={onToggleRail}
+                testId="tw-toggle-rail"
+              />
             )}
             {isDirectionScoped && (
               <nav aria-label={t("task-workspace.scope_breadcrumb_label")} className="flex min-w-0 items-center gap-1.5 text-label text-ink-3">
@@ -410,9 +406,11 @@ export function TaskWorkspaceCanvas({
           {!isDirectionScoped && activeTab === "overview" && (
             <div className="flex shrink-0 items-center gap-2">
               {showDirectionKanban && (
-                <button
-                  type="button"
-                  data-testid="tw-kanban-nesting-toggle"
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  icon="layers"
+                  testId="tw-kanban-nesting-toggle"
                   data-nesting-mode={kanbanNestingMode}
                   aria-pressed={kanbanNestingMode === "grouped"}
                   title={t(
@@ -421,55 +419,37 @@ export function TaskWorkspaceCanvas({
                       : "task-workspace.kanban_nesting_switch_to_grouped",
                   )}
                   onClick={toggleKanbanNestingMode}
-                  className="tw-kanban-empty-toggle touch-hit"
+                  className={cx("touch-hit", kanbanNestingMode === "grouped" && "bg-hover text-ink")}
                 >
-                  <Icon name="layers" size={12} className="shrink-0" />
-                  <span>{t("task-workspace.kanban_group_by_parent")}</span>
-                </button>
+                  {t("task-workspace.kanban_group_by_parent")}
+                </Button>
               )}
               {showDirectionKanban && emptyDirectionCount > 0 && (
-                <button
-                  type="button"
-                  data-testid="tw-kanban-toggle-empty"
+                <Button
+                  tone="quiet"
+                  size="sm"
+                  icon={showEmptyDirections ? "eye" : "eyeOff"}
+                  testId="tw-kanban-toggle-empty"
                   aria-pressed={showEmptyDirections}
                   onClick={() => setShowEmptyDirections((v) => !v)}
-                  className="tw-kanban-empty-toggle touch-hit"
+                  className={cx("touch-hit", showEmptyDirections && "bg-hover text-ink")}
                 >
-                  <Icon name={showEmptyDirections ? "eye" : "eyeOff"} size={12} className="shrink-0" />
-                  <span>
-                    {showEmptyDirections
-                      ? t("task-workspace.kanban_hide_empty_directions", { count: emptyDirectionCount })
-                      : t("task-workspace.kanban_show_empty_directions", { count: emptyDirectionCount })}
-                  </span>
-                </button>
+                  {showEmptyDirections
+                    ? t("task-workspace.kanban_hide_empty_directions", { count: emptyDirectionCount })
+                    : t("task-workspace.kanban_show_empty_directions", { count: emptyDirectionCount })}
+                </Button>
               )}
-              <div
-                role="group"
-                aria-label={t("task-workspace.overview_mode_label")}
-                data-testid="tw-overview-mode-switch"
-                className="tw-segmented shrink-0"
-              >
-                <button
-                  type="button"
-                  aria-pressed={overviewMode === "summary"}
-                  data-testid="tw-overview-mode-summary"
-                  data-active={overviewMode === "summary" ? "true" : "false"}
-                  onClick={() => chooseOverviewMode("summary")}
-                  className="tw-segmented-btn"
-                >
-                  {t("task-workspace.overview_mode_summary")}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={overviewMode === "board"}
-                  data-testid="tw-overview-mode-board"
-                  data-active={overviewMode === "board" ? "true" : "false"}
-                  onClick={() => chooseOverviewMode("board")}
-                  className="tw-segmented-btn"
-                >
-                  {t("task-workspace.overview_mode_board")}
-                </button>
-              </div>
+              <Segmented
+                compact
+                testId="tw-overview-mode-switch"
+                label={t("task-workspace.overview_mode_label")}
+                value={overviewMode}
+                onChange={chooseOverviewMode}
+                options={[
+                  { v: "summary", label: t("task-workspace.overview_mode_summary"), testId: "tw-overview-mode-summary" },
+                  { v: "board", label: t("task-workspace.overview_mode_board"), testId: "tw-overview-mode-board" },
+                ]}
+              />
             </div>
           )}
         </div>
@@ -521,9 +501,7 @@ export function TaskWorkspaceCanvas({
               onMutated={onRefresh}
             />
           ) : loading && !board ? (
-            <div className="flex h-48 items-center justify-center">
-              <Loading />
-            </div>
+            <PageLoading className="h-48" />
           ) : showDirectionKanban ? (
             <TaskWorkspaceDirectionKanban
               manager={manager}
@@ -646,11 +624,7 @@ export function TaskWorkspaceCanvas({
                               <span className="truncate text-submeta text-ink-2">{prompt}</span>
                             )}
                           </div>
-                          {item.asked_at && (
-                            <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
-                              {ago(item.asked_at) || formatDate(item.asked_at)}
-                            </span>
-                          )}
+                          {item.asked_at && <When at={item.asked_at} className="shrink-0 text-submeta text-ink-3" />}
                           <Icon name="chevronRight" size={12} className="shrink-0 text-ink-3" />
                         </button>
                       );
@@ -744,11 +718,7 @@ export function TaskWorkspaceCanvas({
                           <span className="shrink-0 text-submeta text-ink-3 whitespace-nowrap">
                             {bucketLabel(bucketKey)}
                           </span>
-                          {updatedAt && (
-                            <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
-                              {ago(updatedAt) || formatDate(updatedAt)}
-                            </span>
-                          )}
+                          {updatedAt && <When at={updatedAt} className="shrink-0 text-submeta text-ink-3" />}
                           <Icon name="chevronRight" size={12} className="shrink-0 text-ink-3" />
                         </button>
                       );

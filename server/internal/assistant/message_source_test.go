@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -86,30 +87,42 @@ func TestMessageSourcesInternalRelayNotices(t *testing.T) {
 			}
 		})
 	}
+	// Owner card-answer wakes stay Persona notices, while internal routed card reviews use supervision.
+	ownerAnswer := relayMsg{From: "ix_owner", FromTitle: "Persona", Tool: askAnswerTool, Owner: true, Text: "Owner answered"}
+	if got := ownerAnswer.source(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("owner card answer source = %+v, want %+v", got, want)
+	}
+	for _, tool := range []string{cardAgentPermission, cardAgentQuestion, cardConfirmOutbound, cardParkWatchApproval} {
+		routed := relayMsg{From: tool, FromTitle: "Bash", Tool: tool, Card: "ix_1", Internal: true, Text: "Review card"}
+		wantSup := &proto.MessageSource{Kind: proto.SourceSupervision}
+		if got := routed.source(); !reflect.DeepEqual(got, wantSup) {
+			t.Fatalf("routed %s source = %+v, want %+v", tool, got, wantSup)
+		}
+	}
 }
 
 func TestMessageSourcesScheduledPaths(t *testing.T) {
-	for _, repeat := range []string{repeatOnce, repeatDaily, repeatInterval} {
+	for _, repeat := range []string{schedule.RepeatOnce, schedule.RepeatDaily, schedule.RepeatInterval} {
 		t.Run(repeat, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			s := newStorelessService(t, f)
-			task := Task{ID: "scheduled-source", Title: "Inspection", Prompt: "Read the result.", Repeat: repeat, EveryMinutes: 30, Time: "09:00", At: time.Now(), Enabled: true}
+			task := schedule.Task{ID: "scheduled-source", Title: "Inspection", Prompt: "Read the result.", Repeat: repeat, EveryMinutes: 30, Time: "09:00", At: time.Now(), Enabled: true}
 			setTasks(s, task)
 			if _, err := runNow(t, s, task.ID); err != nil {
 				t.Fatal(err)
 			}
-			assertSentSource(t, f, taskMessageSource(task))
+			assertSentSource(t, f, schedule.TaskMessageSource(task))
 			if _, err := runNow(t, s, task.ID); err != nil {
 				t.Fatal(err)
 			}
-			assertSentSource(t, f, taskMessageSource(task))
+			assertSentSource(t, f, schedule.TaskMessageSource(task))
 			// A follow-up addressed to an existing conversation uses the same source.
 			task.SessionID, task.MachineID = "receiver", "server"
 			setTasks(s, task)
 			if _, err := runNow(t, s, task.ID); err != nil {
 				t.Fatal(err)
 			}
-			assertSentSource(t, f, taskMessageSource(task))
+			assertSentSource(t, f, schedule.TaskMessageSource(task))
 			waitRuns(t, s, 3)
 		})
 	}

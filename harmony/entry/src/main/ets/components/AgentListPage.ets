@@ -22,6 +22,7 @@ import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
 import { util } from '@kit.ArkTS';
 import { ClientModel } from '../models/ClientModel';
+import { PhoneChatForward } from '../models/PhoneChatForward';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
 import { AgentWorkspace, AgentWorkspaceGroup, agentGroupingLabels, NEEDS_GROUP } from '../models/AgentWorkspace';
 import { ProjectAgent, ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
@@ -258,6 +259,8 @@ export struct AgentListPage {
   @Event onOpenTerminals: () => void = () => {};
   @Event onDropPayloadOnAgent: (row: ResourceRow, payload: CrossPaneDropPayload) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
+  @Param forwardState?: PhoneChatForward = undefined;
+  @Event onForwardNewAgent: () => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
@@ -413,7 +416,7 @@ export struct AgentListPage {
     return JSON.stringify([machines.map((row: ResourceRow) => [row.group, row.manager, row.id, row.title, row.state]),
       unavailableSessionSources(this.model.directoryOwners())]);
   }
-  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey')
+  @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey', 'model.showBotmux', 'model.showBotmuxSupported')
   catalogChanged(): void {
     if (!this.active) return;
     if (this.listMoving) { this.directoryPending = true; return; }
@@ -559,9 +562,21 @@ export struct AgentListPage {
   }
 
   private syncRowBindings(): void {
-    const visible = this.workspace.visibleRows();
-    this.mixedMachines = new Set(visible.map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
-    this.mixedHubs = new Set(visible.map((row: ResourceRow) => row.group)).size > 1;
+    const groups = this.workspace.groups;
+    const displayedByGroup = groups.map((group: AgentWorkspaceGroup): ResourceRow[] => this.workspace.displayRows(group));
+    let first: ResourceRow | undefined;
+    let mixedMachines = false;
+    let mixedHubs = false;
+    for (const rows of displayedByGroup) {
+      if (mixedHubs) break;
+      for (const row of rows) {
+        if (!first) first = row;
+        if (row.group !== first.group) { mixedHubs = true; mixedMachines = true; break; }
+        if (row.manager !== first.manager || row.machine !== first.machine) mixedMachines = true;
+      }
+    }
+    this.mixedMachines = mixedMachines;
+    this.mixedHubs = mixedHubs;
     const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
     const sameOwnerScope = this.rowBindingOwner === this.model && this.rowBindingScope === scope;
     const previous = sameOwnerScope ? this.groupBindings : [];
@@ -572,8 +587,8 @@ export struct AgentListPage {
       available.set(binding.identity, bindings);
     });
     const occurrences = new Map<string, number>(), next: BoundAgentGroup[] = [];
-    this.workspace.groups.forEach((group: AgentWorkspaceGroup) => {
-      const displayed = this.workspace.displayRows(group);
+    groups.forEach((group: AgentWorkspaceGroup, index: number) => {
+      const displayed = displayedByGroup[index];
       const occurrence = occurrences.get(group.id) || 0;
       occurrences.set(group.id, occurrence + 1);
       const identity = JSON.stringify([group.id, occurrence]);
@@ -2625,7 +2640,7 @@ export struct AgentListPage {
         Row({ space: Tokens.spaceM }) {
           Stack({ alignContent: Alignment.Center }) {
             SymbolGlyph(Symbols.agents)
-              .fontSize('18vp')
+              .fontSize(Tokens.interfaceFontVp(18, this.environment.fontScale))
               .fontColor([Colors.ai])
           }
           .width(32)
@@ -2647,7 +2662,7 @@ export struct AgentListPage {
           PersonaStatusPill({ tone: 'neutral', label: String(this.personalAgentCount) })
 
           SymbolGlyph(Symbols.expand)
-            .fontSize('12vp')
+            .fontSize(Tokens.interfaceFontVp(12, this.environment.fontScale))
             .fontColor([Colors.tertiary])
         }
         .width('100%')
@@ -2674,6 +2689,11 @@ export struct AgentListPage {
   @Builder personalAgentsSheetBuilder() {
     PersonalAgentsSheet({
       model: this.model,
+      forwardState: this.forwardState,
+      onForwardNewAgent: () => {
+        this.personalAgentsSheetOpen = false;
+        this.onForwardNewAgent();
+      },
       onClose: () => { this.personalAgentsSheetOpen = false; },
       onChanged: () => { this.refreshPersonalAgents().catch(() => undefined); }
     })

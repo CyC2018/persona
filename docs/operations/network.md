@@ -147,6 +147,12 @@ On non-Linux platforms without flags, or ordinary interface enumeration after ne
 
 Address-change notifications trigger rescans, with periodic fallback. Candidates mean an address was found locally or configured, **not that it is publicly reachable**. `seen_at` is collection time, not connectivity-test time. Clients obtain lists through authenticated `/api/v1/endpoints` and WS `hello`; only connections declaring `endpoints` receive address-change events.
 
+An app pairing code can carry one additional LAN address alongside up to two public HTTPS alternatives. The Hub
+prefers a private address on its TLS listener. If that listener has no LAN address and plaintext LAN access is
+enabled, it uses a private IPv4 address on the HTTP listener, preferring the macOS Bonjour name on a wildcard bind
+when available. It uses discovered addresses on the Hub's listeners and skips automatic LAN alternatives in
+containers, where a bridge address may be unreachable from the host's LAN.
+
 Broadband reconnection may change IPv6 prefixes, invalidating existing connections / literal addresses. Recover with a domain: `public.ddns` makes hub update DNS (see [configuration](config.md#ddnspublicddns)), including optional `ipv4_interfaces` for tracking a specific local or VPN interface's IPv4 in priority order, or use an external DDNS tool for AAAA/A records. Either way, add the HTTPS domain URL with TLS port to `public.advertise` so the app receives it; `advertise` alone does not update DNS.
 
 ### Client-added candidates
@@ -162,12 +168,13 @@ Android implementation: [android.md](../android/android.md#连接地址设置--�
 
 iOS implementation (#4670): Settings › hub › Addresses keeps a paired hub's other addresses on the device, in the pairing (`PairedHub.addresses`, `apple/Shared/Hubs.swift`); pairings saved before this have none and work as before. The paired address always comes first; added ones can be removed and reordered.
 
-- Each added address may carry its own Cloudflare Access service token, sent only to that address's origin (see [Behind Cloudflare Access](#behind-cloudflare-access)). The pairing's own token stays with the paired address.
+- A pairing link with `alt` probes the paired URL and its alternates, preferring the paired URL if it answers within the usual grace. After pairing, the other direct addresses are saved alongside existing manual addresses, even if they could not be reached on the network used for pairing (#24110).
+- Each address may carry its own Cloudflare Access service token, sent only to that address's origin (see [Behind Cloudflare Access](#behind-cloudflare-access)).
 - `HubRoute` probes every address of the hub at once, together with the group's other candidates, on connect, reconnect and network change (another Wi-Fi, a VPN switched on or off). It takes the first address in the user's order that answers; a later one only when every earlier one failed, or none answered within `HubRoute.centerGrace` of the first answer. Nothing answering: the paired address, for the socket's own retries.
 - On a later address, the app asks the earlier ones again on every network change and every `HubRoute.centerRecheck`, and moves back once one answers.
-- An added address must answer the health probe with the paired hub's `hub_id` (once the app knows it). An answer without a `hub_id` fails the probe, and a hello from another hub on an added address changes nothing in the pairing. HTTPS uses system trust and hostname verification; there is no fingerprint pinning on iOS yet.
-- Known gap against the spec above: iOS does not hold plain HTTP to the LAN or check the peer address. An `http://` address works as the paired one does, on any host, and the device token goes over it unencrypted. Add `http://` addresses only for networks you trust (a VPN overlay, the LAN).
-- Typing an address: one without a scheme gets `https://` in front, a bare IP or `localhost` too (`http://` only when typed), and the line under the field shows the full address **Add Address** will add. An address that still can't be read, a scheme other than http or https, or one the hub has already (scheme and host in any case, the default port written or not) is said on that line instead, and Add stays off (`HubAddressInput`, `apple/Shared/Hubs.swift`).
+- An added address must answer the health probe with the paired hub's `hub_id` once the app knows it. A hello from another hub on an added address changes nothing in the pairing. During multi-address pairing, direct HTTPS candidates with an IP literal or a matching `tls` port use the link's `fp` when present. The pin stays with the address for future connections. Other HTTPS addresses, including `via` relays, use system trust and hostname verification.
+- Plaintext addresses must name a private LAN IP or a `.local` host. Manual entries also support loopback, with HTTPS as the default scheme when omitted. Release builds reject loopback alternates and relays from pairing codes. iOS checks the URL's host at entry. It does not verify the resolved peer address before using HTTP.
+- Typing an address without a scheme adds `https://`. The line under the field shows the full address **Add Address** will add. Invalid and duplicate addresses leave Add off. Scheme and host casing, the default port, and a trailing slash do not distinguish addresses (`HubAddressInput`, `apple/Shared/Hubs.swift`).
 - Settings › hub shows the address in use under the hub's name, and the Addresses page marks it **In Use**.
 - **What each try came to** (#11390, `HubOutcome`, `apple/Shared/HubOutcome.swift`): the probe gives each address one outcome instead of yes or no. Only
   **Answers** passes, so which address is taken, the order, the grace, the probe's 3-second timeout and the retries are as above.

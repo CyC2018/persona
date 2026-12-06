@@ -10,6 +10,7 @@ import type { DigestCluster, DigestDeepLink, DigestReason } from "./digest-types
  *  "every key is used" surface. */
 export const REASON_KEYS: Record<string, string> = {
   owner_decision_waiting_age: "overview-digest.reason_owner_decision_waiting_age",
+  acceptance_waiting_age: "overview-digest.reason_acceptance_waiting_age",
   irreversible: "overview-digest.reason_irreversible",
   overdue: "overview-digest.reason_overdue",
   lifecycle_expired: "overview-digest.reason_lifecycle_expired",
@@ -29,6 +30,7 @@ export function reasonKey(code: string): string {
 export const KIND_KEYS: Record<string, string> = {
   todo: "overview-digest.kind_todo",
   ask: "overview-digest.kind_ask",
+  acceptance: "overview-digest.kind_acceptance",
   decision: "overview-digest.kind_decision",
   task: "overview-digest.kind_task",
 };
@@ -78,6 +80,7 @@ export const BOARD_BUCKETS = [
   "done",
   "cancelled",
 ] as const;
+export const OPEN_BOARD_BUCKETS = BOARD_BUCKETS.filter((key) => key !== "done" && key !== "cancelled");
 export const LIFECYCLE_STATES = [
   "active",
   "needs_recheck",
@@ -109,7 +112,7 @@ export function ageChartItem(c: DigestCluster, title: string, labels: Record<str
 }
 
 export function bucketChartItem(c: DigestCluster, title: string, labels: Record<string, string>): UIItem {
-  const p = pointsFor(BOARD_BUCKETS, c.buckets, labels);
+  const p = pointsFor(OPEN_BOARD_BUCKETS, c.buckets, labels);
   return barChartItem(title, p.labels, p.values);
 }
 

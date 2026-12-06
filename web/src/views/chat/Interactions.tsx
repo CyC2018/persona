@@ -1,5 +1,7 @@
+import { EvidenceLinks } from "../assistant/EvidenceLink";
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
+import { cardOffer, offersHandBack } from "../../lib/card-actions";
 import { api, ApiError, enc } from "../../lib/api";
 import { answerCard, interruptCardAnswer, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
 import { isCommandPrompt } from "../../lib/command-prompt";
@@ -33,11 +35,11 @@ import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPU
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import type { MenuItem } from "../../ui/menu-model";
-import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, PLAN_MAX, showsAnswered } from "./dock";
+import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, showsAnswered } from "./dock";
 import { useCardCut } from "./card-cut";
 import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
-import { ScrollFold } from "./fold-scroll";
+import { CardText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
 import { cardState, requestRoute } from "../../lib/card-focus";
@@ -155,7 +157,7 @@ const KIND_TONE: Record<CardKind["tone"], string> = { needs: "text-status-needs-
  * A card's secondary actions — Skip, View in Chat — are in a ⋯ at the end of its footer (CardMore), as a decision keeps
  * its own (#23243, #23278, #23279); why it can't be skipped, and a Skip that failed, stay in view under its body. In To
  * decide its header also carries where the card stands in the run ("‹ 2 / 5 ›") and the task it is for, as its source.
- * Hand back stays in a question's header (#23385) wherever the hub offers it (`no_hand_back`, #23250), and under the
+ * Hand back stays in a question's header (#23385) wherever the hub offers it (`card.actions`, else `no_hand_back`), and under the
  * body on the other kinds. `viewSource`: the card's own way to the conversation it came from, outside To decide.
  */
 export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind, onDismiss, headerHandBack = false, skip, viewSource, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; kind?: CardKind; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; viewSource?: () => void; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
@@ -425,6 +427,7 @@ function CardMore({ items, disabled }: { items: MenuItem[]; disabled?: boolean }
 
 function ToolLoopCard({ ix }: { ix: Interaction }) {
   const [busy, setBusy] = useState(false);
+  const [skipError, setSkipError] = useState<string>();
   const sending = useRef(false);
   const keys = useCardKeys();
   const tapGuard = useChatCardTapGuard(ix);
@@ -442,14 +445,30 @@ function ToolLoopCard({ ix }: { ix: Interaction }) {
       setBusy(false);
     }
   };
+  // Skip where the hub offers it (#24222): the check can be taken back, and the hub takes nothing but its two options
+  // otherwise, so there is no answer of one's own
+  const skip = async () => {
+    if (sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    try {
+      const result = await answerCard(ix, { cancel: true });
+      setSkipError(result.ok ? undefined : result.error);
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  };
   return (
     <Card
       kicker={t("chat-interactions.tool_loop_kicker")}
       title={q.question}
       cardKeys={keys}
       tapGuard={tapGuard}
+      busy={busy}
+      skip={cardOffer(ix.card, "skip", false).offered ? { run: () => void skip(), error: skipError } : undefined}
       footer={options.map((option, i) => (
-        <Button key={i} tone={i === 0 ? "quiet" : "primary"} className="min-w-0 shrink" title={option.label} disabled={busy} onClick={() => void send(option.label)}>
+        <Button key={i} tone={i === 0 ? "quiet" : "primary"} className="min-w-0 shrink" title={option.label} disabled={busy} onClick={() => void send(option.label)} testId={`tool-loop-option-${i}`}>
           <span className="truncate">{option.label}</span>
         </Button>
       ))}
@@ -706,7 +725,10 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
 
   // Skip wherever the request can be cancelled, as iOS offers it (can_cancel, not where the card sits): a question the
   // manager asks itself has no terminal behind it to hand back to, so out of To decide this is how it is put aside
-  const canSkip = Boolean(ix.can_cancel && canApprove && !onAnswer);
+  const canSkip = cardOffer(ix.card, "skip", Boolean(ix.can_cancel)).offered && canApprove && !onAnswer;
+  // an answer of one's own wherever the hub offers it, but not on a triage card this device can't answer: what is typed
+  // would go to an Agent that has stopped (#24222, as on iOS)
+  const writeOther = !localOnly && cardOffer(ix.card, "write_other", true).offered;
   const skip = async () => {
     if (!canSkip || submitting.current) return;
     submitting.current = true;
@@ -749,7 +771,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       cardKeys={keys}
       tapGuard={tapGuard}
       headerHandBack
-      onDismiss={onAnswer || ix.no_hand_back ? undefined : () => {
+      onDismiss={onAnswer || !offersHandBack(ix) ? undefined : () => {
         clearSlide();
         void resolve(ix, { dismiss: true });
       }}
@@ -790,26 +812,27 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
           <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row sending={busy && singleChoiceAutoSubmit && (picked[qi] ?? []).includes(o.label)} />
         ))}
         {/* the answer that is none of the options, lined up with them: what is typed takes the place of a pick */}
-        <label className="flex min-h-11 items-center gap-2.5 rounded-control px-3 py-1.5 transition-colors focus-within:bg-hover hover:bg-hover">
-          <Icon name="pencil" size={14} className="shrink-0 text-ink-3" />
-          <input
-            value={custom[qi] ?? ""}
-            disabled={localOnly}
-            onFocus={clearSlide}
-            onChange={(e) => {
-              clearSlide();
-              setCustom((c) => ({ ...c, [qi]: e.target.value }));
-              if (e.target.value) setPicked((p) => ({ ...p, [qi]: [] }));
-            }}
-            {...ime.handlers}
-            onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && (last ? all && void send() : answered(qi) && allowed(qi) && advance())}
-            placeholder={t("chat-interactions.custom_placeholder")}
-            aria-label={t("chat-interactions.custom_answer")}
-            // focused in a box that scrolls, it lands clear of the card's sticky answer row below and of a sticky title
-            // above (the assistant's Pending tray), rather than under either
-            className="min-w-0 flex-1 scroll-my-14 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
-          />
-        </label>
+        {writeOther && (
+          <label className="flex min-h-11 items-center gap-2.5 rounded-control px-3 py-1.5 transition-colors focus-within:bg-hover hover:bg-hover">
+            <Icon name="pencil" size={14} className="shrink-0 text-ink-3" />
+            <input
+              value={custom[qi] ?? ""}
+              onFocus={clearSlide}
+              onChange={(e) => {
+                clearSlide();
+                setCustom((c) => ({ ...c, [qi]: e.target.value }));
+                if (e.target.value) setPicked((p) => ({ ...p, [qi]: [] }));
+              }}
+              {...ime.handlers}
+              onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && (last ? all && void send() : answered(qi) && allowed(qi) && advance())}
+              placeholder={t("chat-interactions.custom_placeholder")}
+              aria-label={t("chat-interactions.custom_answer")}
+              // focused in a box that scrolls, it lands clear of the card's sticky answer row below and of a sticky title
+              // above (the assistant's Pending tray), rather than under either
+              className="min-w-0 flex-1 scroll-my-14 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
+            />
+          </label>
+        )}
       </div>
     </Card>
   );
@@ -851,7 +874,7 @@ function PlanCard({ ix }: { ix: Interaction }) {
       title={t("chat-interactions.plan_title")}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={ix.no_hand_back ? undefined : () => go({ dismiss: true })}
+      onDismiss={!offersHandBack(ix) ? undefined : () => go({ dismiss: true })}
       busy={busy}
       footer={
         rejecting ? (
@@ -892,9 +915,9 @@ function PlanCard({ ix }: { ix: Interaction }) {
         )
       }
     >
-      <div className="overflow-y-auto rounded-[8px] bg-inset px-3 py-2.5 shadow-hairline" style={{ maxHeight: PLAN_MAX }} data-scroll-box>
-        <Markdown text={ix.plan ?? ""} small />
-      </div>
+      {/* its first lines in the card, the whole plan in Details beside the chat, never a box scrolling inside (#24195) */}
+      <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={ix.plan ?? ""} look="markdown" lines={6}
+        className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" data-plan-text="" />
     </Card>
   );
 }
@@ -991,15 +1014,10 @@ export class DelegatedCardFrame extends Component<{ d: DelegatedAnswer; children
   }
 }
 
-/** A terminal dialog's words under its question (#6638): at most six lines in view, the rest a scroll inside them. */
 /** The secret-run card's "commands" label and a multi-select option's key (SecretCards.tsx, MultiScreenCard.tsx): sizes
  *  with no named twin, declared here where those cards were before they moved to their own chunks (#20767). */
 export const SECRET_COMMANDS_LABEL = "mb-1 text-[11px] font-medium text-ink-3";
 export const OPTION_KEY = "flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-[5px] px-1 font-mono text-[10.5px] shadow-hairline";
-export const DETAIL_FOLD = "mb-2 max-h-[6lh] text-[12.5px] leading-relaxed whitespace-pre-wrap text-ink-2";
-
-export const CODE_BOX = "max-h-48 overflow-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[11.5px] leading-[1.6] whitespace-pre-wrap text-ink-2 shadow-hairline";
-
 const FROM_MAX = 48;
 
 /** "From subagent · <type>" for a subagent's card, its type on one line and cut to FROM_MAX; for a child session's card
@@ -1212,7 +1230,7 @@ function PlainScreenCard({ ix }: { ix: Interaction }) {
       title={d?.question || t("chat-interactions.screen_title")}
       cardKeys={keys}
       tapGuard={tapGuard}
-      onDismiss={ix.no_hand_back ? undefined : () => go({ dismiss: true }, "dismiss")}
+      onDismiss={!offersHandBack(ix) ? undefined : () => go({ dismiss: true }, "dismiss")}
       busy={busy !== null}
       footer={<div className="flex w-full min-w-0 flex-col gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -1242,9 +1260,9 @@ function PlainScreenCard({ ix }: { ix: Interaction }) {
         <CloseBlockedAgent ix={ix} disabled={busy !== null} />
       </div>}
     >
-      {/* long words (a command the hub did not read as one, #6638) fold as the chat's long blocks do, so the choices
-          under them are in view: six lines that scroll inside and fade while there is more */}
-      {d?.detail && <ScrollFold className={DETAIL_FOLD} data-screen-detail>{d.detail}</ScrollFold>}
+      {/* long words (a command the hub did not read as one, #6638) fold to their first lines, so the choices under them
+          are in view; Details shows them whole beside the chat (#24195) */}
+      {d?.detail && <CardText id={`${ix.id}:detail`} title={d?.question || t("chat-interactions.screen_title")} text={d.detail} look="mono" className="mb-2" data-screen-detail="" />}
       {d?.options?.length ? (
         <div className="flex flex-col gap-0.5">
           {d.options.map((o, i) =>
@@ -1284,7 +1302,7 @@ function PlainScreenCard({ ix }: { ix: Interaction }) {
           )}
         </div>
       ) : (
-        <pre className="max-h-56 overflow-auto rounded-[8px] bg-[var(--term-bg,#1b1c1f)] px-3 py-2 font-mono text-[11.5px] leading-[1.5] whitespace-pre text-[var(--term-fg,#e6e7e9)]">{ix.screen}</pre>
+        <CardText id={`${ix.id}:screen`} title={d?.question || t("chat-interactions.screen_title")} text={ix.screen ?? ""} look="terminal" lines={4} tail data-screen-raw="" />
       )}
     </Card>
   );
@@ -1521,6 +1539,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
+            {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
             {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}

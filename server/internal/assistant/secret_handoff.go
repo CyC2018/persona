@@ -142,7 +142,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 		return nil, s.secretNodeMissing(ctx, machine, nodes, "handed to an Agent")
 	}
 	launcher, _ := params["launcher"].(string)
-	launcher = s.startLauncher(ctx, launcher)
+	launcher = s.models().StartLauncher(ctx, launcher)
 	kind, shown, err := s.handoffLauncher(ctx, machine, machineName, launcher, nodes)
 	if err != nil {
 		return nil, err
@@ -179,7 +179,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 func (s *Service) handoffLauncher(ctx context.Context, machine, machineName, launcher string, nodes nodeAnnouncer) (proto.HandoffLauncherKind, string, error) {
 	refuse := fmt.Errorf("secrets can be handed only to Claude Code started by a provider Persona manages, plain claude, "+
 		"a launcher script or a function or alias of the computer's shell, not %q", launcher)
-	if l, managed := s.managedNamed(ctx, launcher); managed {
+	if l, managed := s.models().ManagedNamed(ctx, launcher); managed {
 		if l.AgentType() != "claude" {
 			return "", "", refuse
 		}
@@ -188,7 +188,7 @@ func (s *Service) handoffLauncher(ctx context.Context, machine, machineName, lau
 	if launcher == "claude" {
 		return proto.HandoffLauncherClaude, launcher, nil
 	}
-	list, err := s.machineLaunchers(ctx, machine)
+	list, err := s.models().MachineLaunchers(ctx, machine)
 	if err != nil {
 		return "", "", fmt.Errorf("%v (the launchers of %s could not be read: %v)", refuse, machineName, err)
 	}
@@ -584,6 +584,32 @@ func (h *humanSends) has(session, id, text string, picture bool, line string) bo
 	return true
 }
 
+// hasFirst verifies the very first human message of a brand-new user-opened
+// conversation (recorded by Start under firstReplySendID because the first
+// transcript line has no client_msg_id; #5200). It succeeds only while no
+// subsequent SendParams has been recorded for the session, so a later turn can
+// never reuse the first message.
+func (h *humanSends) hasFirst(session, text, line string) bool {
+	if session == "" || line == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ids := h.m[session]
+	if len(ids) != 1 {
+		return false
+	}
+	sent, ok := ids[firstReplySendID]
+	if !ok || sent.words == "" || !sent.matches(text, false, line) {
+		return false
+	}
+	if sent.line == "" {
+		sent.line = line
+		ids[firstReplySendID] = sent
+	}
+	return true
+}
+
 func (sent humanSend) matches(text string, picture bool, line string) bool {
 	return line != "" && !sent.void && time.Since(sent.at) <= humanSendsKeep &&
 		(sent.line == "" || sent.line == line) &&
@@ -636,7 +662,7 @@ type handoffClaim struct {
 // claimHandoffLocked records, under s.fleet.mu as hand-off card id is claimed with r, whether r is an approval from a
 // device the hub vouched for. Claims left behind by a tool that stopped waiting go after an hour.
 func (s *Service) claimHandoffLocked(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
-	if approver == nil || approver.DeviceID == "" || !proto.SecretHandoffApproves(r) || r.AnsweredBy != "" || r.Remembered {
+	if !approver.AllowsHandoff() || !proto.SecretHandoffApproves(r) || r.AnsweredBy != "" || r.Remembered {
 		delete(s.fleet.handoffBy, id)
 		return
 	}

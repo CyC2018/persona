@@ -15,6 +15,7 @@ import (
 // Stable reason codes. Clients map these to localized labels; unknown codes are ignored by older clients.
 const (
 	CodeOwnerDecisionWaitingAge = "owner_decision_waiting_age"
+	CodeAcceptanceWaitingAge    = "acceptance_waiting_age"
 	CodeIrreversible            = "irreversible"
 	CodeOverdue                 = "overdue"
 	CodeLifecycleExpired        = "lifecycle_expired"
@@ -29,10 +30,11 @@ const (
 
 // Item kinds used in PriorityItem.Kind.
 const (
-	KindTodo     = "todo"
-	KindAsk      = "ask"
-	KindDecision = "decision"
-	KindTask     = "task"
+	KindTodo       = "todo"
+	KindAsk        = "ask"
+	KindAcceptance = "acceptance"
+	KindDecision   = "decision"
+	KindTask       = "task"
 )
 
 // Grouping axes.
@@ -137,26 +139,30 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 
 	// Blocked-child counts from part_of edges among open rows (the same edge the board folding uses).
 	childCounts := make(map[string]int, len(in.Items))
-	openCount, waitingOwner := 0, 0
+	openCount, waitingOwner, acceptancePending := 0, 0, 0
 	for i := range in.Items {
 		it := &in.Items[i]
 		if !it.Open {
 			continue
 		}
 		openCount++
-		if it.AskWaiting {
+		switch digestWaitKind(*it) {
+		case assistantwire.OverviewDigestWaitDecision:
 			waitingOwner++
+		case assistantwire.OverviewDigestWaitAcceptance:
+			acceptancePending++
 		}
 		if parent := strings.TrimSpace(it.PartOf); parent != "" {
 			childCounts[parent]++
 		}
 	}
 
+	superseded := supersededObservationSources(in.Items)
 	candidates := make([]assistantwire.OverviewPriorityItem, 0, len(in.Items)+len(in.Tasks))
 	clusterScore := make(map[string]int)
 	for i := range in.Items {
 		it := in.Items[i]
-		if !it.Open {
+		if !it.Open || superseded[it.ID] {
 			continue
 		}
 		key, _ := clusterKey(it, axis)
@@ -197,13 +203,74 @@ func Build(in assistantwire.OverviewDigestInput) assistantwire.OverviewDigest {
 	d.Clusters = buildClusters(in.Items, axis, now, in.CategoryNames, in.DirectionNames, clusterScore, allCandidates)
 
 	d.Totals = &assistantwire.OverviewDigestTotals{
-		Items:          len(in.Items),
-		Open:           openCount,
-		WaitingOnOwner: waitingOwner,
-		TopN:           len(d.TopN),
-		Clusters:       len(d.Clusters),
+		Items:             len(in.Items),
+		Open:              openCount,
+		WaitingOnOwner:    waitingOwner,
+		AcceptancePending: acceptancePending,
+		TopN:              len(d.TopN),
+		Clusters:          len(d.Clusters),
 	}
 	return d
+}
+
+// digestWaitKind keeps legacy in-process callers decision-compatible while requiring new hydration to be explicit.
+func digestWaitKind(it assistantwire.OverviewDigestItem) assistantwire.OverviewDigestWaitKind {
+	switch it.WaitingKind {
+	case assistantwire.OverviewDigestWaitDecision, assistantwire.OverviewDigestWaitAcceptance:
+		return it.WaitingKind
+	case assistantwire.OverviewDigestWaitNone:
+		if it.AskWaiting {
+			return assistantwire.OverviewDigestWaitDecision
+		}
+		return assistantwire.OverviewDigestWaitNone
+	default:
+		return assistantwire.OverviewDigestWaitNone
+	}
+}
+
+// supersededObservationSources honors only an existing, unambiguous two-node merge edge between open owner
+// observations. A normal topology merge already closes its source; this read-only guard also covers a restored or
+// legacy open source without changing lifecycle state. Missing targets, chains, cycles, fan-ins, duplicate ids,
+// cross-kind edges and explicit reopens fail open as separate matters. Titles and observation values never participate.
+func supersededObservationSources(items []assistantwire.OverviewDigestItem) map[assistantwire.OverviewDigestID]bool {
+	out := map[assistantwire.OverviewDigestID]bool{}
+	open := map[assistantwire.OverviewDigestID]assistantwire.OverviewDigestItem{}
+	duplicate := map[assistantwire.OverviewDigestID]bool{}
+	for _, it := range items {
+		if !it.Open || it.Kind != assistantwire.OverviewDigestKindAsk && it.Kind != assistantwire.OverviewDigestKindDecision {
+			continue
+		}
+		if _, exists := open[it.ID]; exists {
+			duplicate[it.ID] = true
+			continue
+		}
+		open[it.ID] = it
+	}
+
+	// Degree pins the whole open merge component to exactly two nodes. In particular, a two-node chain suffix must
+	// not disappear while its predecessor remains separately ranked.
+	degree := map[assistantwire.OverviewDigestID]int{}
+	for id, it := range open {
+		targetID := assistantwire.OverviewDigestID(strings.TrimSpace(string(it.MergedInto)))
+		if targetID == "" || targetID == id || duplicate[id] || duplicate[targetID] {
+			continue
+		}
+		if _, exists := open[targetID]; !exists {
+			continue
+		}
+		degree[id]++
+		degree[targetID]++
+	}
+	for id, it := range open {
+		targetID := assistantwire.OverviewDigestID(strings.TrimSpace(string(it.MergedInto)))
+		target, exists := open[targetID]
+		if !exists || !it.ReopenedAt.IsZero() || strings.TrimSpace(string(target.MergedInto)) != "" ||
+			target.Kind != it.Kind || degree[id] != 1 || degree[targetID] != 1 {
+			continue
+		}
+		out[id] = true
+	}
+	return out
 }
 
 // comparePriority is the deterministic Top-N order: score desc, waiting age desc, item age desc, id asc.
@@ -227,13 +294,15 @@ func scoreItem(it assistantwire.OverviewDigestItem, now time.Time, blockedChildr
 		ageSec = max(int64(now.Sub(it.CreatedAt).Seconds()), 0)
 	}
 	waitingSec := int64(0)
-	if it.AskWaiting {
-		since := it.WaitingSince
-		if since.IsZero() {
-			since = it.CreatedAt
+	observedAt := time.Time{}
+	waitKind := digestWaitKind(it)
+	if waitKind != assistantwire.OverviewDigestWaitNone {
+		observedAt = it.WaitingSince
+		if observedAt.IsZero() {
+			observedAt = it.CreatedAt
 		}
-		if !since.IsZero() {
-			waitingSec = max(int64(now.Sub(since).Seconds()), 0)
+		if !observedAt.IsZero() {
+			waitingSec = max(int64(now.Sub(observedAt).Seconds()), 0)
 		}
 	}
 
@@ -276,11 +345,15 @@ func scoreItem(it assistantwire.OverviewDigestItem, now time.Time, blockedChildr
 		score += weightLifecycleExpired
 	}
 
-	// 3. An open owner decision/ask card waiting on the owner, with its age.
-	if it.AskWaiting {
+	// 3. An open owner decision or accepted-work verification card, with identical deterministic waiting-age scoring.
+	if waitKind != assistantwire.OverviewDigestWaitNone {
 		ageDays := waitingSec / 86400
 		ageHours := waitingSec / 3600
-		reasons = append(reasons, reason(CodeOwnerDecisionWaitingAge, &assistantwire.OverviewReasonParams{
+		code := CodeOwnerDecisionWaitingAge
+		if waitKind == assistantwire.OverviewDigestWaitAcceptance {
+			code = CodeAcceptanceWaitingAge
+		}
+		reasons = append(reasons, reason(code, &assistantwire.OverviewReasonParams{
 			AgeSeconds: waitingSec,
 			AgeHours:   ageHours,
 			AgeDays:    ageDays,
@@ -338,6 +411,8 @@ func scoreItem(it assistantwire.OverviewDigestItem, now time.Time, blockedChildr
 		Reasons:         reasons,
 		AgeSeconds:      ageSec,
 		WaitingSeconds:  waitingSec,
+		WaitKind:        waitKind,
+		ObservedAt:      observedAt,
 		BoardBucket:     it.BoardBucket,
 		LifecycleState:  it.LifecycleState,
 		Priority:        it.Priority,

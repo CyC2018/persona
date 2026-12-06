@@ -1,4 +1,25 @@
 import { turnChangesFromWork } from '../core/WorkPresentation';
+import {
+  TURN_CHANGES_SETTINGS_PATH,
+  buildTurnChangesSettingsPayload,
+  canShowTurnChangesCard,
+  isTurnChangesUnsupportedStatus,
+  parseTurnChangesSettings
+} from '../core/TurnChanges';
+import {
+  BOTMUX_DISPLAY_MODE_KEY,
+  normalizeBotmuxDisplayMode,
+  parseAgentsDisplaySettings
+} from '../core/BotmuxSettings';
+import {
+  CONVERSATION_ORDER_UNSUPPORTED,
+  ConversationOrderCoordinator,
+  afterConversationMove,
+  afterConversationStep,
+  moveConversationIndices,
+  parseConversationOrder,
+  sortByConversationOrder
+} from '../core/ConversationOrder';
 import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import {
   emptyColdStartMetrics,
@@ -7,7 +28,7 @@ import {
   formatColdStartMetricsSummary
 } from './ClientBootstrap';
 import type { ColdStartMetrics } from './ClientBootstrap';
-import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
+import type { BotmuxAttachmentMeta, BotmuxDisplayMode, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
 import type { TailBranchSummary, ViewerRole } from '../core/RewindEdit';
@@ -82,7 +103,7 @@ import { LocalStore } from '../platform/LocalStore';
 import { sessionRelations, SessionRelations, unavailableSessionSources } from './SessionRelations';
 import { SessionArchive } from './SessionArchive';
 import { HubRepository, segment } from './HubRepository';
-import { groupUserImages } from '../core/MessageImageGallery';
+import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
 import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
@@ -91,12 +112,20 @@ import { TranscriptModel } from './TranscriptModel';
 import type { TranscriptLoadState } from './TranscriptModel';
 import type { ItemsErrorKind } from '../core/ItemsLoadRecovery';
 import { Pairing, PairingTarget } from '../platform/Pairing';
-import { CENTER_GRACE_MS, CENTER_RECHECK_MS, canonicalUrlKey, isPrivateOrLanHost } from '../core/MeshPairing';
+import {
+  CENTER_GRACE_MS,
+  CENTER_RECHECK_MS,
+  canonicalUrlKey,
+  candidateTlsPin,
+  isAllowedAltAddress,
+  isPrivateOrLanHost,
+  normalizeAltCandidateUrl
+} from '../core/MeshPairing';
 import { ConversationPlanReplay } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { isAgentInput, recordedDuration } from '../core/AgentEvents';
 import { scopeKey, sessionCapabilities, projectToolTurn, TranscriptReducer, projectTranscriptRows, transcriptRecord, displayQuestionReply } from '../core/Domain';
-import type { SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
+import type { TranscriptProjectionMemory, TranscriptDisplayRow, SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
 import { extractPublishedModules, isRecordingModuleAllowed, parseStoredHubModules, serializeStoredHubModules } from '../core/XiaoYiActions';
 import { LARK_MODULE_FEATURE, MAIL_MODULE_FEATURE, hasRegisteredPushRoute, isHubModuleAllowed, parseHiddenHubPages } from '../core/HubModules';
 import { buildNextSuggestionsPayload, parseAssistantNextSuggestions, resolveAuthoritativeNextSuggestions } from '../core/NextSuggestions';
@@ -454,6 +483,27 @@ export class ClientModel {
   @Trace agentsDisplaySaving: boolean = false;
   hideAgentIntroducedUnreadSaving: boolean = false;
   private agentsDisplayRevision: number = 0;
+  @Trace showBotmux: boolean = true;
+  @Trace showBotmuxSupported: boolean = false;
+  @Trace botmuxOwnerUnionId: string | undefined = undefined;
+  @Trace botmuxDisplayMode: BotmuxDisplayMode = 'decode';
+  @Trace turnChangesShown: boolean | null = null;
+  @Trace turnChangesConfigured: boolean = false;
+  @Trace turnChangesCanWrite: boolean = false;
+  @Trace turnChangesUnsupported: boolean = false;
+  @Trace turnChangesSaving: boolean = false;
+  @Trace turnChangesError: string = '';
+  private turnChangesRevision: number = 0;
+  private turnChangesPendingWrite: boolean | undefined = undefined;
+  @Trace conversationOrder: string[] = [];
+  private savedConversationOrder: string[] = [];
+  private conversationArrange: ConversationOrderCoordinator = new ConversationOrderCoordinator();
+  private botmuxDisplayModeRevision: number = 0;
+  private initialSessionsListHydrated: boolean = false;
+  private initialHydratedKey: string = '';
+  private refreshStartedWithSessionsList: boolean = false;
+  private helloHydrationKey: string = '';
+  private helloHydrationPromise: Promise<void> | undefined = undefined;
   @Trace nextSuggestionsValue: boolean | null = null;
   @Trace nextSuggestionsLoaded: boolean = false;
   @Trace nextSuggestionsSaving: boolean = false;
@@ -1198,6 +1248,9 @@ export class ClientModel {
   private transcriptKey: string = '';
   private revisionItems: TranscriptItem[] = [];
   private publishedSource?: readonly TranscriptItem[];
+  private messageProjectionScope: string = '';
+  private exchangeProjection?: TranscriptProjectionMemory;
+  private projectedMessages?: WeakMap<TranscriptDisplayRow, ChatMessage>;
   private publishedRunning: boolean = false;
   private revisionItemsVersion: number = 0;
   get transcriptVersion(): number { return this.revisionItemsVersion; }
@@ -2155,7 +2208,8 @@ export class ClientModel {
     this.profile = profile; this.activeUrl = profile.baseUrl; this.activeRouteVia = false; const scope = this.scope(); this.connected = false;
     this.clearPendingDecisions();
     this.unresolvedWrites = []; this.operationState = '';
-    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); }
+    if (!keep) { this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.navEditSequence++; this.todayTokens = 0; this.questionReadsBook.reset(); this.questionReadsRevision++; this.rosterDefaultId = ''; this.mainId = ''; this.mainMachineId = ''; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.publishedImageLimits = {}; this.managers = []; this.pushGradingEnabled = undefined; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); }
+    void this.loadBotmuxDisplayMode();
     if (!keep && previousHub !== this.activeHubKey()) { this.countsViews = {}; this.countsRevision++; }
     this.demo = false; this.demoRepository = undefined;
     this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
@@ -2199,6 +2253,13 @@ export class ClientModel {
           this.hideAgentIntroducedUnread = p['hide_agent_introduced_unread'] === true;
           this.hideAgentIntroducedUnreadSupported = true;
         }
+        if (typeof p['show_botmux'] === 'boolean') {
+          this.showBotmux = p['show_botmux'] === true;
+          this.showBotmuxSupported = true;
+        }
+        if (typeof p['turn_changes_shown'] === 'boolean' && this.turnChangesShown === null && !this.turnChangesUnsupported) {
+          this.turnChangesShown = p['turn_changes_shown'] === true;
+        }
       } catch (_) {}
     }
     const hubModulesRes = profileReads[0] as PromiseSettledResult<string>;
@@ -2231,7 +2292,7 @@ export class ClientModel {
     let proxy: SshProxyLease | undefined;
     const viaList = (profile.viaAddresses || []).slice();
     let activeAddress = profile.baseUrl;
-    let activePin = profile.pin;
+    let activePin = candidateTlsPin(profile.pin, false, profile.baseUrl);
     let activeIsVia = false;
     try {
       await this.ssh.bind(this, (): boolean => this.foreground && !this.retired && !this.forgettingProfiles.has(profile.id));
@@ -2249,7 +2310,7 @@ export class ClientModel {
         const chosen = await Pairing.reachable(profile.baseUrl, profile.addresses,
           profile.hubId, profile.pin, current, access, required);
         activeAddress = chosen;
-        activePin = profile.pin;
+        activePin = candidateTlsPin(profile.pin, false, chosen);
         activeIsVia = false;
         return chosen;
       };
@@ -2274,7 +2335,7 @@ export class ClientModel {
       }
       if (!this.owns(generation, scope) || !this.foreground) return;
       if (!proxy && (policy === 'always' || policy === 'fallback')) this.ssh.usingDirectAddress();
-      if (!activeIsVia && address !== profile.baseUrl) { profile.addresses = Array.from(new Set<string>([profile.baseUrl].concat(profile.addresses))).filter((value: string) => value !== address && value.startsWith('https://')); profile.baseUrl = address; await this.saveProfiles(); }
+      if (!activeIsVia && address !== profile.baseUrl) { profile.addresses = Array.from(new Set<string>([profile.baseUrl].concat(profile.addresses))).filter((value: string) => value !== address && isAllowedAltAddress(value)); profile.baseUrl = address; await this.saveProfiles(); }
       this.activeUrl = activeAddress;
       this.activeRouteVia = activeIsVia;
     } catch (error) { if (this.owns(generation, scope)) this.connectionFailure(error as Error); return; }
@@ -2442,7 +2503,7 @@ export class ClientModel {
       this.clearPendingDecisions();
       this.clearDelegatedState();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.offlineQueueItems = []; this.offlineQueueOptIn = false; this.offlineQueueBusy = false; this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
-      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
+      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.integrationsV2 = true; this.integrationsV2Supported = false; this.integrationsV2Saving = false; this.integrationsV2Conflict = false; this.integrationsV2Error = ''; this.integrationsProjectionCapable = false; this.timelineHighlights = false; this.timelineHighlightsSupported = false; this.timelineHighlightsSaving = false; this.timelineHighlightsConflict = false; this.timelineHighlightsError = ''; this.timelineHighlightsEventConversation = ''; this.timelineHighlightsRevision++; this.tasksKernel = false; this.tasksKernelSupported = false; this.tasksKernelSaving = false; this.tasksKernelConflict = false; this.tasksKernelError = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
       this.publishedImageLimits = {};
@@ -2598,13 +2659,17 @@ export class ClientModel {
         }
         this.repository?.transport.hello(this.helloFeaturesList());
         const generation = this.generation, scope = this.scope();
-        this.reconcileWrites().then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.refresh(); }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).then((): void => { if (this.owns(generation, scope)) void this.drainAutoSendOfflineQueue(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
+        this.reconcileWrites().then(async (): Promise<void> => {
+          if (this.owns(generation, scope)) await this.hydrateSessionListAfterHello(generation, scope);
+        }).then(async (): Promise<void> => { if (this.owns(generation, scope)) await this.flushNotification(); }).then((): void => { if (this.owns(generation, scope)) void this.drainAutoSendOfflineQueue(); }).catch((error: Error) => { if (this.owns(generation, scope)) this.failure(error); });
       } else if (type === 'counts') {
         this.applyCountsFrame(payload);
       } else if (type === 'push_grading') {
         this.pushGradingEnabled = Wire.bool(data, 'enabled');
       } else if (type === 'sessions_list') {
-        if (!this.repository?.hasSessionRevision(Wire.text(data, 'revision'))) this.queueRefresh(true);
+        const rev = Wire.text(data, 'revision');
+        const hydrating = this.helloHydrationPromise && this.helloHydrationKey === JSON.stringify([this.generation, this.scope()]);
+        if (!(hydrating && !rev) && !this.repository?.hasSessionRevision(rev)) this.queueRefresh(true);
       } else if (type === 'notify') { if (!this.detached) nativeNotifications.receive(this, data); }
       else if (type === 'fleet') { if (!this.detached) nativeLiveView.receiveFleetEvent(this, data).catch(() => {}); }
       else if (type === 'navigation') {
@@ -2719,7 +2784,20 @@ export class ClientModel {
     const generation = this.generation, scope = this.scope(), repo = this.repository, owner = this.heldOwner(), heldRevision = owner.heldRevision(scope);
     this.busy = true;
     try {
-      const sessions = await repo.sessions(this.features.includes('sessions_list')), assistant = await repo.call('/api/v1/assistant');
+      const startGeneration = this.generation, startScope = this.scope();
+      const startAssistantRev = this.assistantSettingsReadRev;
+      const previousSessions = this.sessions, previousChats = this.conversations;
+      const paged = this.features.includes('sessions_list');
+      this.refreshStartedWithSessionsList = paged;
+      const sessionsPromise = repo.sessions(paged);
+      const assistantPromise = repo.call('/api/v1/assistant').then((snapshot: Record<string, Object>): Record<string, Object> => {
+        if (this.owns(startGeneration, startScope) && this.repository === repo && (paged || !this.sessionsReady || this.conversations.length === 0)) {
+          this.landAssistantSnapshot(snapshot, true, this.assistantSettingsReadRev === startAssistantRev);
+        }
+        return snapshot;
+      });
+      const fetched = await Promise.all([sessionsPromise, assistantPromise]);
+      const sessions = fetched[0], assistant = fetched[1];
       const machines = await repo.machines();
       let managers: ResourceRow[] = [];
       let managersReadOk = false;
@@ -2731,7 +2809,6 @@ export class ClientModel {
       if (!this.owns(generation, scope)) return;
       if (heldRevision !== owner.heldRevision(scope)) { this.queueRefresh(); return; }
       sessions.forEach((row: ResourceRow) => row.group = this.profile.id); machines.forEach((row: ResourceRow) => row.group = this.profile.id);
-      const previousSessions = this.sessions, previousChats = this.conversations;
       this.sessions = ResourceRow.reconcile(this.sessions, sessions);
       this.sessionsReady = true;
       this.machines = ResourceRow.reconcile(this.machines, machines);
@@ -2771,15 +2848,7 @@ export class ClientModel {
         else { this.selected.raw = JSON.stringify(Wire.payload(['read_only'], [true])); this.selected.state = 'unknown'; this.clearPendingDecisions(); }
         this.reconcileMessageCopies();
       }
-      this.acceptSidebarConfig(assistant);
-      this.acceptAssistantSettings(assistant);
-      this.mainId = Wire.text(assistant, 'main'); this.mainMachineId = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
-      const conversations = Wire.rows(assistant, 'conversations').map((data: Record<string, Object>) => {
-        const row = ResourceRow.from(data, 'conversation'); row.manager = this.profile.manager;
-        if (!row.machine) row.machine = Wire.text(assistant, 'machine_id'); if (!row.session) row.session = row.id;
-        return row;
-      });
-      this.conversations = ResourceRow.reconcile(this.conversations, conversations);
+      this.landAssistantSnapshot(assistant, false, this.assistantSettingsReadRev === startAssistantRev);
       this.indexDirectoryArchive();
       if (this.selected.kind === 'conversation') {
         const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine));
@@ -2807,6 +2876,7 @@ export class ClientModel {
       if (this.section === 2) await this.refreshPhoneList('inbox', repo, generation, scope, true);
       else if (!this.detached) this.refreshPhoneList('inbox', repo, generation, scope, false).catch(() => {});
       this.refreshAgentsDisplay(repo, generation, scope).catch(() => {});
+      this.refreshTurnChangesSettings(repo, generation, scope).catch(() => {});
       this.refreshNavigation(repo, generation, scope).catch(() => {});
       this.refreshTodayTokens(repo, generation, scope).catch(() => {});
     } catch (error) { if (this.owns(generation, scope)) this.failure(error as Error); }
@@ -2826,12 +2896,46 @@ export class ClientModel {
     this.hideAgentIntroducedUnreadSupported = supported; this.hideAgentIntroducedUnread = enabled;
     for (const v of this.views.values()) if (v.profile.id === profileId && !v.retired) { v.hideAgentIntroducedUnreadSupported = supported; v.hideAgentIntroducedUnread = enabled; }
   }
+  private syncViewsBotmuxDisplayMode(profileId: string, mode: BotmuxDisplayMode): void {
+    for (const view of this.views.values()) {
+      if (view.profile.id === profileId && !view.retired) {
+        view.botmuxDisplayModeRevision++;
+        view.botmuxDisplayMode = mode;
+      }
+    }
+  }
+  private syncViewsShowBotmux(profileId: string, supported: boolean, showBotmux: boolean, ownerUnionId?: string): void {
+    for (const view of this.views.values()) {
+      if (view.profile.id === profileId && !view.retired) {
+        view.showBotmuxSupported = supported;
+        view.showBotmux = showBotmux;
+        view.botmuxOwnerUnionId = ownerUnionId;
+      }
+    }
+  }
+  private syncViewsTurnChanges(profileId: string): void {
+    for (const view of this.views.values()) {
+      if (view.profile.id === profileId && !view.retired) {
+        const prev = view.turnChangesShown;
+        view.turnChangesShown = this.turnChangesShown;
+        view.turnChangesConfigured = this.turnChangesConfigured;
+        view.turnChangesCanWrite = this.turnChangesCanWrite;
+        view.turnChangesUnsupported = this.turnChangesUnsupported;
+        view.turnChangesError = this.turnChangesError;
+        if (prev !== view.turnChangesShown && view.renderedMessages.length > 0) {
+          view.publishMessages();
+        }
+      }
+    }
+  }
   private persistAgentsDisplayCache(profileId: string): Promise<void> {
     if (this.demo) return Promise.resolve();
     const k: string[] = [], v: Object[] = [];
     if (this.agentsDisplaySupported) { k.push('use_herdr_tab_name'); v.push(this.useHerdrTabName); }
     if (this.keepSeenUnreadSupported) { k.push('keep_seen_unread'); v.push(this.keepSeenUnread); }
     if (this.hideAgentIntroducedUnreadSupported) { k.push('hide_agent_introduced_unread'); v.push(this.hideAgentIntroducedUnread); }
+    if (this.showBotmuxSupported) { k.push('show_botmux'); v.push(this.showBotmux); }
+    if (this.turnChangesShown !== null && !this.turnChangesUnsupported) { k.push('turn_changes_shown'); v.push(this.turnChangesShown === true); }
     return k.length ? this.local.put(this.agentsDisplayKey(profileId), JSON.stringify(Wire.payload(k, v))).catch(() => {}) : Promise.resolve();
   }
   dismissAgentIntroducedUnreadHint(): void { this.agentIntroducedUnreadHintDismissed = true; this.local.put('agents-introduced-unread-hint-dismissed', '1').catch(() => {}); }
@@ -2937,8 +3041,14 @@ export class ClientModel {
         this.useHerdrTabName = false;
         this.syncViewsAgentsDisplay(this.profile.id, false, false, keepSupported, keepEnabled);
       }
+      const parsedDisplay = parseAgentsDisplaySettings(result);
+      this.showBotmuxSupported = parsedDisplay.showBotmuxSupported;
+      this.showBotmux = parsedDisplay.showBotmux;
+      this.botmuxOwnerUnionId = parsedDisplay.botmuxOwnerUnionId;
+      this.syncViewsShowBotmux(this.profile.id, this.showBotmuxSupported, this.showBotmux, this.botmuxOwnerUnionId);
       const hasHide = typeof result['hide_agent_introduced_unread'] === 'boolean';
       this.applyHideAgentIntroduced(this.profile.id, hasHide, hasHide && result['hide_agent_introduced_unread'] === true);
+      if (this.showBotmuxSupported) this.publishDirectory();
       this.persistAgentsDisplayCache(this.profile.id);
     } catch (error) {
       if (error instanceof HttpFailure && [404, 501].includes(error.status) && this.owns(generation, scope) && rev === this.agentsDisplayRevision) {
@@ -2946,8 +3056,13 @@ export class ClientModel {
         this.useHerdrTabName = false;
         this.keepSeenUnreadSupported = false;
         this.keepSeenUnread = false;
+        this.showBotmuxSupported = false;
+        this.showBotmux = true;
+        this.botmuxOwnerUnionId = undefined;
         this.syncViewsAgentsDisplay(this.profile.id, false, false, false, false);
+        this.syncViewsShowBotmux(this.profile.id, false, true, undefined);
         this.applyHideAgentIntroduced(this.profile.id, false, false);
+        this.publishDirectory();
       }
     }
   }
@@ -3024,6 +3139,304 @@ export class ClientModel {
       return false;
     } finally {
       if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.hideAgentIntroducedUnreadSaving = false;
+    }
+  }
+  private landAssistantSnapshot(assistant: Record<string, Object>, immediate: boolean, applySettings: boolean = true): void {
+    if (applySettings) {
+      this.acceptSidebarConfig(assistant);
+      this.acceptAssistantSettings(assistant, false, true);
+      this.acceptConversationOrder(assistant, true);
+    }
+    this.mainId = Wire.text(assistant, 'main');
+    this.mainMachineId = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
+    const conversations = Wire.rows(assistant, 'conversations').map((data: Record<string, Object>) => {
+      const row = ResourceRow.from(data, 'conversation'); row.manager = this.profile.manager;
+      if (!row.machine) row.machine = Wire.text(assistant, 'machine_id');
+      if (!row.session) row.session = row.id;
+      return row;
+    });
+    if (immediate && conversations.length === 0 && this.conversations.length > 0) return;
+    this.conversations = ResourceRow.reconcile(this.conversations, conversations);
+  }
+  private async hydrateSessionListAfterHello(generation: number, scope: string): Promise<void> {
+    if (!this.owns(generation, scope)) return;
+    const paged = this.features.includes('sessions_list');
+    if (!paged) {
+      await this.refresh();
+      return;
+    }
+    const key = JSON.stringify([generation, scope]);
+    if (this.initialSessionsListHydrated && this.initialHydratedKey === key) return;
+    if (this.helloHydrationPromise && this.helloHydrationKey === key) {
+      return this.helloHydrationPromise;
+    }
+    const task = (async (): Promise<void> => {
+      if (this.refreshTask && this.refreshOwner === key && !this.refreshStartedWithSessionsList) {
+        await this.refreshTask.catch(() => {});
+      }
+      if (!this.owns(generation, scope)) return;
+      await this.refresh();
+      if (this.owns(generation, scope)) {
+        this.initialSessionsListHydrated = true;
+        this.initialHydratedKey = key;
+      }
+    })();
+    this.helloHydrationKey = key;
+    this.helloHydrationPromise = task;
+    try {
+      await task;
+    } finally {
+      if (this.helloHydrationPromise === task) this.helloHydrationPromise = undefined;
+    }
+  }
+  private async loadBotmuxDisplayMode(): Promise<void> {
+    const rev = this.botmuxDisplayModeRevision;
+    try {
+      const saved = await this.local.get(BOTMUX_DISPLAY_MODE_KEY);
+      if (rev === this.botmuxDisplayModeRevision && saved) {
+        this.botmuxDisplayMode = normalizeBotmuxDisplayMode(saved);
+      }
+    } catch (_) {}
+  }
+  async setBotmuxDisplayMode(mode: BotmuxDisplayMode): Promise<void> {
+    const next = normalizeBotmuxDisplayMode(mode);
+    this.botmuxDisplayModeRevision++;
+    this.botmuxDisplayMode = next;
+    this.syncViewsBotmuxDisplayMode(this.profile.id, next);
+    await this.local.put(BOTMUX_DISPLAY_MODE_KEY, next).catch(() => {});
+  }
+  async setShowBotmux(enabled: boolean): Promise<boolean> {
+    if (this.demo || !this.connected || !this.repository || this.agentsDisplaySaving) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, profileId = this.profile.id;
+    const previous = this.showBotmux;
+    const rev = ++this.agentsDisplayRevision;
+    this.agentsDisplaySaving = true;
+    this.showBotmux = enabled;
+    this.syncViewsShowBotmux(profileId, this.showBotmuxSupported, enabled, this.botmuxOwnerUnionId);
+    this.publishDirectory();
+    try {
+      const result = await repo.call('/api/v1/agents/display-settings', 'PUT', Wire.payload(['show_botmux'], [enabled]));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.agentsDisplayRevision) return false;
+      const parsed = parseAgentsDisplaySettings(result);
+      this.showBotmuxSupported = parsed.showBotmuxSupported || true;
+      this.showBotmux = parsed.showBotmuxSupported ? parsed.showBotmux : enabled;
+      if (parsed.botmuxOwnerUnionId !== undefined) this.botmuxOwnerUnionId = parsed.botmuxOwnerUnionId;
+      this.syncViewsShowBotmux(profileId, this.showBotmuxSupported, this.showBotmux, this.botmuxOwnerUnionId);
+      this.publishDirectory();
+      await this.persistAgentsDisplayCache(profileId);
+      return true;
+    } catch (error) {
+      if (this.owns(generation, scope) && this.repository === repo && rev === this.agentsDisplayRevision) {
+        this.showBotmux = previous;
+        this.syncViewsShowBotmux(profileId, this.showBotmuxSupported, previous, this.botmuxOwnerUnionId);
+        this.publishDirectory();
+        this.failure(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.agentsDisplaySaving = false;
+    }
+  }
+  showsTurnChanges(): boolean {
+    const row = this.sessionRow();
+    const data: Record<string, Object> = row.kind ? row.data() : Wire.parse('{}');
+    return canShowTurnChangesCard(
+      this.turnChangesShown,
+      this.demo,
+      this.selected.kind,
+      Wire.bool(data, 'assistant'),
+      Wire.text(data, 'source_kind'),
+      this.selected.session || this.selected.id
+    );
+  }
+  async refreshTurnChangesSettings(repo: HubRepository, generation: number, scope: string): Promise<void> {
+    if (this.demo || this.turnChangesSaving || !this.owns(generation, scope)) return;
+    const rev = this.turnChangesRevision;
+    try {
+      const result = await repo.call(TURN_CHANGES_SETTINGS_PATH);
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision || this.turnChangesSaving) return;
+      const parsed = parseTurnChangesSettings(result);
+      if (!parsed) return;
+      const prev = this.turnChangesShown;
+      this.turnChangesShown = parsed.shown;
+      this.turnChangesConfigured = parsed.configured;
+      this.turnChangesCanWrite = parsed.canWrite;
+      this.turnChangesUnsupported = false;
+      if (this.turnChangesPendingWrite === undefined) this.turnChangesError = '';
+      if (prev !== this.turnChangesShown) this.publishMessages();
+      this.syncViewsTurnChanges(this.profile.id);
+      await this.persistAgentsDisplayCache(this.profile.id);
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision || this.turnChangesSaving) return;
+      if (error instanceof HttpFailure && isTurnChangesUnsupportedStatus(error.status)) {
+        const prev = this.turnChangesShown;
+        this.turnChangesShown = null;
+        this.turnChangesConfigured = false;
+        this.turnChangesCanWrite = false;
+        this.turnChangesUnsupported = true;
+        this.turnChangesPendingWrite = undefined;
+        this.turnChangesError = '';
+        if (prev !== null) this.publishMessages();
+        this.syncViewsTurnChanges(this.profile.id);
+        await this.persistAgentsDisplayCache(this.profile.id);
+      }
+    }
+  }
+  async setTurnChangesShown(enabled: boolean): Promise<boolean> {
+    if (this.demo || this.turnChangesSaving || this.turnChangesUnsupported || !this.turnChangesCanWrite) return false;
+    if (!this.connected || !this.repository) {
+      this.turnChangesPendingWrite = enabled;
+      this.turnChangesError = 'offline';
+      this.syncViewsTurnChanges(this.profile.id);
+      return false;
+    }
+    const generation = this.generation, scope = this.scope(), repo = this.repository, profileId = this.profile.id;
+    const rev = ++this.turnChangesRevision;
+    const previous = this.turnChangesShown;
+    this.turnChangesSaving = true;
+    this.turnChangesError = '';
+    this.turnChangesPendingWrite = enabled;
+    try {
+      const result = await repo.call(TURN_CHANGES_SETTINGS_PATH, 'PUT', buildTurnChangesSettingsPayload(enabled));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision) return false;
+      const parsed = parseTurnChangesSettings(result);
+      const nextShown = parsed ? parsed.shown : enabled;
+      this.turnChangesShown = nextShown;
+      this.turnChangesConfigured = parsed ? parsed.configured : true;
+      this.turnChangesCanWrite = parsed ? parsed.canWrite : true;
+      this.turnChangesUnsupported = false;
+      this.turnChangesPendingWrite = undefined;
+      this.turnChangesError = '';
+      if (previous !== nextShown) this.publishMessages();
+      this.syncViewsTurnChanges(profileId);
+      await this.persistAgentsDisplayCache(profileId);
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.turnChangesRevision) return false;
+      if (error instanceof HttpFailure && isTurnChangesUnsupportedStatus(error.status)) {
+        this.turnChangesShown = null;
+        this.turnChangesConfigured = false;
+        this.turnChangesCanWrite = false;
+        this.turnChangesUnsupported = true;
+        this.turnChangesPendingWrite = undefined;
+        this.turnChangesError = '';
+        if (previous !== null) this.publishMessages();
+        this.syncViewsTurnChanges(profileId);
+        await this.persistAgentsDisplayCache(profileId);
+        return false;
+      }
+      this.turnChangesShown = previous;
+      this.turnChangesError = error instanceof HttpFailure
+        ? (error.status === 401 || error.status === 403 ? 'permission_denied' : (error.code || 'failed'))
+        : 'failed';
+      this.syncViewsTurnChanges(profileId);
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.turnChangesRevision) this.turnChangesSaving = false;
+    }
+  }
+  async retryTurnChanges(): Promise<boolean> {
+    if (this.turnChangesPendingWrite !== undefined) return this.setTurnChangesShown(this.turnChangesPendingWrite);
+    if (!this.repository) return false;
+    this.turnChangesError = '';
+    await this.refreshTurnChangesSettings(this.repository, this.generation, this.scope());
+    return !this.turnChangesError;
+  }
+  conversationOrderScope(): string {
+    return (this.profile.id || '') + '|' + (this.profile.manager || '');
+  }
+  private syncDisplayedConversationOrder(): void {
+    this.conversationOrder = this.conversationArrange.shown(this.conversationOrderScope(), this.savedConversationOrder);
+  }
+  acceptConversationOrder(assistant: Record<string, Object> | undefined, fullSnapshot: boolean = false): void {
+    if (!assistant) return;
+    const hasField = Wire.has(assistant, 'conversation_order');
+    if (!hasField && !fullSnapshot) return;
+    const parsed = parseConversationOrder(assistant['conversation_order']);
+    this.savedConversationOrder = parsed ?? [];
+    this.syncDisplayedConversationOrder();
+  }
+  private arrangedConversationIds(): string[] {
+    const main = this.mainId, mainMachine = this.mainMachineId, group = this.profile.id, manager = this.profile.manager;
+    const open = this.conversations.filter((row: ResourceRow): boolean => {
+      const id = row.session || row.id;
+      const data = row.data();
+      return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
+        !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
+        Wire.text(data, 'origin').trim() !== 'aside';
+    });
+    const timestamp = (row: ResourceRow): number => {
+      const data = row.data();
+      const raw = Wire.text(data, 'updated_at', Wire.text(data, 'created_at'));
+      const stamp = Date.parse(raw);
+      if (!Number.isFinite(stamp)) return Number.NEGATIVE_INFINITY;
+      const fraction = raw.match(/:\d{2}\.\d{3}(\d+)/);
+      return stamp + (fraction ? Number('0.' + fraction[1]) : 0);
+    };
+    const byActivity = open.slice().sort((a: ResourceRow, b: ResourceRow): number => {
+      const diff = timestamp(b) - timestamp(a);
+      if (diff !== 0) return diff;
+      const left = a.session || a.id, right = b.session || b.id;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return sortByConversationOrder(byActivity, this.conversationOrder, (row: ResourceRow): string => row.session || row.id)
+      .map((row: ResourceRow): string => row.session || row.id);
+  }
+  async moveConversation(shown: readonly string[], fromIndex: number, toIndex: number): Promise<boolean> {
+    const move = moveConversationIndices(shown, fromIndex, toIndex);
+    if (!move) return false;
+    const order = afterConversationMove(this.arrangedConversationIds(), this.conversationOrder, move.from, move.to);
+    return this.saveConversationOrder(order);
+  }
+  async stepConversation(id: string, step: -1 | 1, shown: readonly string[]): Promise<boolean> {
+    const order = afterConversationStep(this.arrangedConversationIds(), shown, this.conversationOrder, id, step);
+    if (!order) return false;
+    return this.saveConversationOrder(order);
+  }
+  async resetConversationOrder(): Promise<string[] | undefined> {
+    const before = this.conversationOrder.slice();
+    if (before.length === 0) return undefined;
+    const ok = await this.saveConversationOrder([]);
+    return ok ? before : undefined;
+  }
+  async saveConversationOrder(order: readonly string[]): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, orderScope = this.conversationOrderScope();
+    const manager = this.profile.manager || this.rosterDefaultId || '';
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    this.assistantSettingsReadRev++;
+    try {
+      const saveTask = this.conversationArrange.save(
+        order,
+        orderScope,
+        async (nextOrder: string[]): Promise<Record<string, Object> | undefined> => {
+          const result = await repo.call(path, 'PUT', { 'conversation_order': nextOrder }, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+          if (!this.owns(generation, scope) || this.repository !== repo) throw new Error('stale_owner');
+          return result;
+        },
+        (saved: string[]): void => {
+          if (this.owns(generation, scope) && this.conversationOrderScope() === orderScope) {
+            this.savedConversationOrder = saved;
+            this.assistantSettingsReadRev++;
+            this.syncDisplayedConversationOrder();
+          }
+        }
+      );
+      this.syncDisplayedConversationOrder();
+      const res = await saveTask;
+      if (res.outcome === 'superseded') return true;
+      if (res.outcome === 'saved' && this.owns(generation, scope) && this.conversationOrderScope() === orderScope) {
+        this.syncDisplayedConversationOrder();
+      }
+      return res.outcome === 'saved';
+    } catch (error) {
+      if (this.owns(generation, scope) && this.conversationOrderScope() === orderScope) {
+        this.syncDisplayedConversationOrder();
+        this.refreshAssistantSettings().catch(() => {});
+        const msg = (error as Error).message || '';
+        this.error = msg === CONVERSATION_ORDER_UNSUPPORTED ? CONVERSATION_ORDER_UNSUPPORTED : 'failed';
+      }
+      return false;
     }
   }
   syncIntegrationsProjectionCapability(): void {
@@ -3219,6 +3632,7 @@ export class ClientModel {
     }
   }
   acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
+    this.acceptConversationOrder(assistant, fullSnapshot);
     const supported = typeof assistant['todos_v2'] === 'boolean';
     const nextTodosV2 = supported ? assistant['todos_v2'] === true : true;
     const intSupported = typeof assistant['integrations_v2'] === 'boolean';
@@ -4118,7 +4532,11 @@ export class ClientModel {
           !(tailWork?.agent === 'claude' && tailWork.sectionTitle)) pulse = tr('work_live_active');
       }
     }
-    const display = this.renderedMessages.filter(message => !hideEmptyWork || !message.work || message.work.inspectionSteps.length > 0);
+    const rawDisplay = this.renderedMessages.filter(message => !hideEmptyWork || !message.work || message.work.inspectionSteps.length > 0);
+    const showTurnChanges = this.showsTurnChanges();
+    const display = showTurnChanges
+      ? rawDisplay
+      : rawDisplay.map((item: ChatMessage): ChatMessage => item.turnChanges ? item.withoutTurnChanges() : item);
     if (this.liveTranscriptText) {
       const last = display[display.length - 1];
       const continues = last?.role === 'assistant' && !!last.text && !last.turnDuration && !last.processIds && this.liveTranscriptText.startsWith(last.text);
@@ -4424,15 +4842,35 @@ export class ClientModel {
     const session = this.sessionRow().data();
     const cwd = Wire.text(session, 'cwd') || this.selected?.path || '';
     const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript' || (this.selected?.session || this.selected?.id || '').includes('@');
-    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
+    const agent = Wire.text(session, 'agent');
+    const scope = JSON.stringify([target, this.revisionHistory, agent, cwd, delegated, this.language]);
+    if (!historical && this.messageProjectionScope !== scope) {
+      this.messageProjectionScope = scope;
+      this.exchangeProjection = { exchanges: new Map() };
+      this.projectedMessages = new WeakMap<TranscriptDisplayRow, ChatMessage>();
+    }
+    const mapped = historical ? undefined : this.projectedMessages;
+    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, agent,
       (action: string): string => tr('next_step_' + action),
-      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
+      (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0,
+      historical ? undefined : this.exchangeProjection).map((row, index, rows): ChatMessage => {
+      // Image grouping mutates the anchor, and expanding clipped inputs can supply
+      // attachments without a wire item change. Rebuild those rows even in old turns.
+      let reusable = row.kind !== 'image';
+      if (row.kind === 'input') {
+        const before = rows[index - 1]?.kind, after = rows[index + 1]?.kind;
+        reusable = !row.item.full_size && !row.item.question_replies_cut &&
+          before !== 'image' && before !== 'input' && after !== 'image' && after !== 'input';
+      }
+      const cached = reusable ? mapped?.get(row) : undefined;
+      if (cached) return cached;
       if (row.kind === 'work') {
         const summary = new ChatMessage(row.id, 'work');
         summary.historical = historical;
         summary.work = row.work; summary.turnChanges = turnChangesFromWork(row.work, cwd); summary.ownerTarget = target;
         summary.at = row.work.userMessages.length ? this.itemTime(row.work.userMessages[0]) : 0;
         summary.running = row.work.running; summary.toolCount = row.work.toolCount; summary.thoughtCount = row.work.thoughtCount;
+        mapped?.set(row, summary);
         return summary;
       }
       const item = row.item;
@@ -4493,6 +4931,16 @@ export class ClientModel {
         message.role = 'next_step'; message.nextStep = row.proposal;
       } else if (row.kind === 'image') {
         message.role = item.role === 'user' ? 'user' : 'assistant'; message.imageId = item.id;
+        const itemMachine = transcriptItemSourceMachine(item);
+        const itemVer = transcriptItemImageVersion(item);
+        message.sourceMachine = itemMachine;
+        message.imageVersion = itemVer;
+        if (item.id && (itemMachine || itemVer)) {
+          const meta: Record<string, string> = {};
+          if (itemMachine) meta['sourceMachine'] = itemMachine;
+          if (itemVer) meta['imageVersion'] = itemVer;
+          message.imageMeta[item.id] = meta;
+        }
       } else if (row.kind === 'event' || (row.kind === 'input' && isAgentInput(item))) {
         message.role = 'event'; message.event = item;
       } else if (row.kind === 'input') {
@@ -4522,6 +4970,7 @@ export class ClientModel {
         message.unread = item['unread'] === true;
         message.replyUsage = parseReplyTokenUsage(item['usage'] as Object);
       }
+      if (reusable) mapped?.set(row, message);
       return message;
     });
     const combined: ChatMessage[] = [];
@@ -4574,6 +5023,9 @@ export class ClientModel {
   }
   private closeTranscript(): Promise<void> {
     this.expandedAttachments.clear();
+    this.messageProjectionScope = '';
+    this.exchangeProjection = undefined;
+    this.projectedMessages = undefined;
     this.transcriptHistoryReady = false;
     this.resetTranscriptLoadState();
     const closing = this.transcript ? Promise.resolve(this.transcript.close()).catch(() => {}) : Promise.resolve();
@@ -4728,7 +5180,7 @@ export class ClientModel {
     const root=this.directoryParent;
     return root && root.profile.id===this.profile.id && root.profile.hubId===this.profile.hubId ? root : this;
   }
-  canForwardTo(row:ResourceRow,ended:boolean=true):boolean {
+  canForwardTo(row:ResourceRow,ended:boolean=true,allowSelected:boolean=false):boolean {
     if (!this.connected || (row.group && row.group!==this.profile.id) || !['session','conversation'].includes(row.kind) ||
       !row.id || !row.machine || !this.profile.id) return false;
     const endpoints=this.forwardDirectory();
@@ -4739,15 +5191,15 @@ export class ClientModel {
     if(Wire.bool(d,'deleted') || Wire.has(d,'capabilities') && !Wire.bool(caps,'send'))return false;
     if (!effective.canSend || Wire.bool(d,'archived') || Wire.bool(d,'health') || Wire.bool(d,'is_health') ||
         Wire.text(d,'space')==='health' || Wire.text(d,'purpose')==='health' || Wire.text(d,'kind')==='health') return false;
-    if (this.selected.machine===row.machine && (this.selected.session||this.selected.id)===(row.session||row.id)) return false;
+    if (!allowSelected && this.selected.machine===row.machine && (this.selected.session||this.selected.id)===(row.session||row.id)) return false;
     if (row.kind==='conversation' || Wire.bool(d,'assistant')) return true;
     const machine=endpoints.machines.find((m:ResourceRow)=>m.id===row.machine && (!m.group || m.group===this.profile.id));
     return !!machine && Wire.bool(machine.data(),'online') && (ended || current.state.toLowerCase()!=='offline');
   }
-  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean):Promise<void> {
+  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false):Promise<void> {
     const generation=this.connectionGeneration(),scope=this.scope();
     const key=JSON.stringify([scopeKey({groupId:this.profile.id,managerId:target.manager || this.profile.manager}),target.kind,target.machine,target.id]);
-    const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target);
+    const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target,true,allowSelected);
     if(!current()) throw new Error('request_updated');
     const root=this.directoryParent || this, viewers:ClientModel[]=[root,...Array.from(root.views.values())];
     const active=viewers.filter((v:ClientModel)=>v.selected.id && v.target()===key && !v.draftLoading && !v.retired);
@@ -6117,7 +6569,8 @@ export class ClientModel {
     this.demo = true; this.pairingRequired = false; this.connected = true; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll(); this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
     this.features = []; this.rememberedHubModules = null; this.sidebarConfig = ''; this.navigationSyncStatus = 'localOnly'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
     this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined;
-    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
+    this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.showBotmux = true; this.showBotmuxSupported = false; this.botmuxOwnerUnionId = undefined; this.turnChangesShown = null; this.turnChangesConfigured = false; this.turnChangesCanWrite = false; this.turnChangesUnsupported = false; this.turnChangesSaving = false; this.turnChangesError = ''; this.turnChangesPendingWrite = undefined; this.turnChangesRevision++; this.conversationOrder = []; this.savedConversationOrder = []; this.conversationArrange.resetPending(); this.initialSessionsListHydrated = false; this.initialHydratedKey = ''; this.refreshStartedWithSessionsList = false; this.helloHydrationKey = ''; this.helloHydrationPromise = undefined;
+    void this.loadBotmuxDisplayMode();
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.todosV2 = true; this.todosV2Supported = true; this.todosV2Prefs = defaultClientTodosV2Prefs();
     this.integrationsV2 = true; this.integrationsV2Supported = true; this.integrationsProjectionCapable = true;
@@ -6170,57 +6623,15 @@ export class ClientModel {
 
   /** Normalizes a candidate Hub alternate URL matching `HubTransport.normalizeBaseUrl()` and `EndpointConfig` (`https://`-only). */
   private normalizeCandidateHubUrl(raw: string): string {
-    const trimmed = (raw || '').trim();
-    if (!trimmed || trimmed.length > 2048 || /[\s\r\n\\\u0000-\u001f\u007f]/.test(trimmed)) return '';
-    const m = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?$/i.exec(trimmed);
-    if (!m || m[1].toLowerCase() !== 'https') return '';
-    const authority = m[2];
-    const rawPath = m[3] || '';
-    if (authority.includes('@')) return '';
-    let host = '';
-    let portText = '';
-    if (authority.startsWith('[')) {
-      const closeIdx = authority.indexOf(']');
-      if (closeIdx <= 1) return '';
-      host = authority.slice(0, closeIdx + 1).toLowerCase();
-      const rest = authority.slice(closeIdx + 1);
-      if (rest.length > 0) {
-        if (!rest.startsWith(':')) return '';
-        portText = rest.slice(1);
-      }
-      if (!/^\[[0-9a-f:.]+\]$/.test(host)) return '';
-    } else {
-      const firstColon = authority.indexOf(':');
-      const lastColon = authority.lastIndexOf(':');
-      if (firstColon !== lastColon) return '';
-      host = (firstColon >= 0 ? authority.slice(0, firstColon) : authority).toLowerCase();
-      portText = firstColon >= 0 ? authority.slice(firstColon + 1) : '';
-      if (!host || host.includes('..') || host.startsWith('.') || host.endsWith('.') ||
-          host.startsWith('-') || host.endsWith('-') || !/^[a-z0-9.-]+$/.test(host)) {
-        return '';
-      }
-      if (!host.includes('.') && host !== 'localhost') return '';
+    try {
+      const normalized = normalizeAltCandidateUrl(raw);
+      return isAllowedAltAddress(normalized) ? normalized : '';
+    } catch (_) {
+      return '';
     }
-    let port = 443;
-    if (portText.length > 0) {
-      if (!/^\d{1,5}$/.test(portText)) return '';
-      port = Number(portText);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
-    }
-    if (rawPath.length > 0) {
-      for (const part of rawPath.split('/')) {
-        let decoded = '';
-        try { decoded = decodeURIComponent(part); } catch (_) { return ''; }
-        if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return '';
-      }
-    }
-    const strippedPath = rawPath.replace(/\/+$/, '');
-    const normalizedPath = strippedPath === '' || strippedPath === '/' ? '' : strippedPath;
-    const portSuffix = port !== 443 ? ':' + String(port) : '';
-    return 'https://' + host + portSuffix + normalizedPath + '/';
   }
 
-  /** Updates post-pairing candidate Hub addresses (`https://`-only, max 8) and refreshes active transport. */
+  /** Updates post-pairing candidate Hub addresses (`https://` or direct LAN `http://`, max 8) and refreshes active transport. */
   async updateHubAddresses(hubId: string, addresses: string[]): Promise<boolean> {
     const cleanId = (hubId || this.profile.id || '').trim();
     if (!cleanId) return false;

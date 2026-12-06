@@ -3,38 +3,36 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // taskHandoff is rendered after placement and launcher fitting. An optional node.info read must never turn a
 // usable assignment into a failed or indefinitely waiting start merely because its handoff hint is unavailable.
-func (s *Service) taskHandoff(ctx context.Context, machine string, fit startAgent) string {
-	return prompts.RenderTaskHandoff(s.taskEntry(ctx, machine, fit))
-}
-
-// isTerminalLauncherSource reports whether a launcher's provenance represents a terminal pane rather than a runtime
-// or desktop app. Empty is a legacy shell launcher (proto.Launcher).
-func isTerminalLauncherSource(source, agent string) bool {
-	source = compat.Source(source)
-	if source == "persona" && agent == "agy" {
-		return false // managed agy starts on its runtime (node/runtimes_start.go), not a pane
+func (s *Service) taskHandoff(ctx context.Context, machine string, fit models.StartAgent, task *PlanTask) string {
+	entry := s.taskEntry(ctx, machine, fit)
+	if !s.promptWorkerSlimOn(ctx) {
+		return prompts.RenderTaskHandoff(entry)
 	}
-	return source == "" || source == "zshrc" || source == "path" || source == "persona" || source == "builtin" && agent == "claude"
+	handoff := prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{TaskHandoff: entry, HasTodo: true, Readonly: task.Readonly})
+	return handoff + "\n\n" + slimWorkerTaskFiles(task, entry.Language)
 }
 
 // taskEntry is the verified way the fitted Agent reaches its own Persona tools: the MCP tools, the terminal entry
 // (the node's executable), or none. The handoff note names it, and a task leader's note follows it (#12136).
-func (s *Service) taskEntry(ctx context.Context, machine string, fit startAgent) prompts.TaskHandoff {
-	source := compat.Source(fit.source)
+func (s *Service) taskEntry(ctx context.Context, machine string, fit models.StartAgent) prompts.TaskHandoff {
+	source := compat.Source(fit.Source)
 	// A runtime or app's same-family agent does not establish terminal caller identity.
 	// Paseo injects the existing Persona MCP server into its Claude and Codex providers.
-	terminal := isTerminalLauncherSource(source, fit.agent)
-	mcp := terminal && fit.agent == "claude" || source == proto.EnginePaseo && (fit.agent == "claude" || fit.agent == "codex")
-	return s.taskEntryFor(ctx, machine, fit.agent, mcp, terminal)
+	terminal := models.IsTerminalLauncherSource(source, fit.Agent)
+	mcp := terminal && fit.Agent == "claude" || source == proto.EnginePaseo && (fit.Agent == "claude" || fit.Agent == "codex")
+	return s.taskEntryFor(ctx, machine, fit.Agent, mcp, terminal)
 }
 
 // adoptedTaskEntry uses the running session's provenance. A Codex app-server thread
@@ -90,4 +88,41 @@ func (s *Service) nodeExecutable(ctx context.Context, machine string) string {
 	// Keep paths, including quotes and line breaks, as JSON data rather than constructing a shell command.
 	encoded, _ := json.Marshal(exe)
 	return string(encoded)
+}
+
+var workerChecklistMarker = lazyre.New(`^(?:[-*+]|[0-9]+[.)])[ \t]+`)
+
+// workerPromptCriteria removes exact checklist lines already supplied in the assignment. The supervisor keeps the full list.
+func workerPromptCriteria(t *PlanTask) []string {
+	seen := make(map[string]bool)
+	for _, body := range []string{t.Prompt, t.Context} {
+		for line := range strings.SplitSeq(body, "\n") {
+			seen[workerChecklistMarker.ReplaceAllString(strings.TrimSpace(line), "")] = true
+		}
+	}
+	var criteria []string
+	for _, criterion := range t.DoneWhen {
+		if !seen[strings.TrimSpace(criterion)] {
+			criteria = append(criteria, criterion)
+		}
+	}
+	return criteria
+}
+
+// A task can ask for a downloadable file in its text or criteria. Input attachments do not imply a file deliverable.
+var workerFileDelivery = lazyre.New("(?im)" +
+	`(?:^|[ \x60])file:[ \t]*(?:<|/|[a-z]:[\\/])|` +
+	`\b(?:attach|deliver|export|provide|return|send)\b[^\n.!?]{0,64}\b(?:file|attachment|pdf|csv|xlsx|docx|zip|png|jpe?g|spreadsheet)s?\b|` +
+	`(?:交付|导出|发送|提供|附上)[^\n。！？]{0,24}(?:文件|附件|表格|压缩包|pdf|csv|xlsx|docx|zip|png)|` + // i18n-ignore: Chinese words a task uses to ask for a file, matched in its own text
+	`(?:ファイル|pdf|csv|xlsx|docx|zip|png)[^\n。！？]{0,24}(?:提出|納品|添付|出力|送付|エクスポート)`) // i18n-ignore: Japanese words a task uses to ask for a file, matched in its own text
+
+func slimWorkerTaskFiles(t *PlanTask, language string) string {
+	for _, texts := range [][]string{{t.Prompt, t.Goal, t.Context}, t.DoneWhen} {
+		for _, text := range texts {
+			if workerFileDelivery.MatchString(text) {
+				return prompts.RenderTaskFiles(language)
+			}
+		}
+	}
+	return prompts.RenderSlimTaskFiles(language)
 }

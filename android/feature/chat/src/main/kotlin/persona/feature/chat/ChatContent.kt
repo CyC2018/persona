@@ -178,7 +178,9 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     // Keep this message's rendered Markdown while its next parse runs. Falling back to raw text on each delta
     // repeatedly changes block geometry. A different message or cache must start with its own state.
     val render by key(id, cache) {
-        produceState(cache.cachedRenderState(id, source), source, streaming) {
+        // A new short reply parses in place, so its first frame is never its raw Markdown.
+        val first = remember { cache.cachedRenderState(id, source) ?: cache.firstRenderStateNow(id, source, streaming) }
+        produceState(first, source, streaming) {
             value = cache.parseRenderState(id, source, streaming)
         }
     }
@@ -198,7 +200,8 @@ private fun ChatMarkdownBody(text: String, id: String, bodyStyle: TextStyle, col
     val root = (parsed as? MarkdownResult.Success)?.node
     val richInlines = rememberPreparedRichTextInlines(
         root = root,
-        source = source,
+        // The node offsets index the text the parse ran on (links and formulas rewritten, possibly an older delta).
+        source = (parsed as? MarkdownResult.Success)?.content ?: source,
         bodyStyle = bodyStyle,
         type = type,
         palette = palette,

@@ -7,7 +7,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -20,7 +22,7 @@ import (
 // modulePorts wires the narrow core ports (modapi.Ports) this Service serves to loaded modules.
 func (s *Service) modulePorts() modapi.Ports {
 	return modapi.Ports{
-		Tasks:    briefTaskPort{s: s},
+		Tasks:    briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })},
 		Todos:    briefTodoPort{s: s},
 		Inbox:    briefInboxPort{s: s},
 		Later:    briefLaterPort{s: s},
@@ -31,33 +33,28 @@ func (s *Service) modulePorts() modapi.Ports {
 		Prompts:  briefPromptPort{},
 
 		WeeklyReview:    weeklyReviewPort{s: s},
-		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s}), // with its triage, which the Task Workspace runs
+		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
 	}
 }
 
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
 	out := make([]modapi.BriefBoardRow, len(rows))
 	for i, r := range rows {
-		out[i] = modapi.BriefBoardRow{
-			Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary,
-			From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink,
-			Machine: r.machine, Session: r.session, Asked: r.asked,
-		}
+		out[i] = modapi.BriefBoardRow{Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
 	}
 	return out
 }
 
 func fromBriefBoardRow(r modapi.BriefBoardRow) boardRow {
-	return boardRow{
-		blocking: r.Blocking, waited: r.Waited, id: r.ID, summary: r.Summary,
-		from: r.From, link: r.Link, nudged: r.Nudged,
-		machine: r.Machine, session: r.Session, asked: r.Asked,
-	}
+	return boardRow{blocking: r.Blocking, waited: r.Waited, id: r.ID, summary: r.Summary, from: r.From, link: r.Link, nudged: r.Nudged, machine: r.Machine, session: r.Session, asked: r.Asked}
 }
 
 // ---- TaskPort ----
 
-type briefTaskPort struct{ s *Service }
+type briefTaskPort struct {
+	s *Service
+	overviewdigest.CardPort
+}
 
 func (p briefTaskPort) BotLang(ctx context.Context) string          { return string(p.s.botLang(ctx)) }
 func (p briefTaskPort) WebBase(ctx context.Context) string          { return p.s.webBase(ctx) }
@@ -86,6 +83,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 		delivery = currentDelivery(t)
 	}
 	return modapi.BriefAsk{
+		Links:         append([]visualLink(nil), a.Links...),
 		Changed:       a.Changed,
 		Conclusion:    a.Conclusion,
 		Outcome:       a.Outcome,
@@ -424,13 +422,13 @@ func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, 
 type briefSchedulePort struct{ s *Service }
 
 func (p briefSchedulePort) MorningFactsDue(ctx context.Context, weekday int) bool {
-	sc, err := p.s.lockedSchedule(ctx)
+	sc, err := p.s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return false
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
-		if t.ID == "morning" && t.Enabled && t.Repeat == repeatDaily && t.Facts && hhmm.MatchString(t.Time) &&
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
+		if t.ID == "morning" && t.Enabled && t.Repeat == schedule.RepeatDaily && t.Facts && schedule.Hhmm.MatchString(t.Time) &&
 			(len(t.Weekdays) == 0 || slices.Contains(t.Weekdays, weekday)) {
 			return true
 		}
@@ -443,16 +441,16 @@ func (p briefSchedulePort) MorningFactsDue(ctx context.Context, weekday int) boo
 // the 200-entry display history, so ordinary run trimming cannot forget it.
 func (p briefSchedulePort) ClaimFallbackReceipt(ctx context.Context, key string) bool {
 	s := p.s
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return false
 	}
-	defer sc.mu.Unlock()
-	if _, ok := sc.briefFallbacks[key]; ok {
+	defer sc.Mu.Unlock()
+	if _, ok := sc.BriefFallbacks[key]; ok {
 		return false
 	}
 	now := time.Now().UTC()
-	next := maps.Clone(sc.briefFallbacks)
+	next := maps.Clone(sc.BriefFallbacks)
 	if next == nil {
 		next = map[string]time.Time{}
 	}
@@ -463,19 +461,19 @@ func (p briefSchedulePort) ClaimFallbackReceipt(ctx context.Context, key string)
 		if cas, ok := st.(settingRevisionCAS); ok {
 			cur := next
 			for range maxSettingCASAttempts {
-				newRev, saved, err := cas.CompareSettingRevision(wctx, briefFallbacksKey, sc.fallbacksRev, cur)
+				newRev, saved, err := cas.CompareSettingRevision(wctx, schedule.BriefFallbacksKey, sc.FallbacksRev, cur)
 				if err != nil {
 					s.observeStoreWriteErr(err)
 					s.logf("briefing fallback receipt %s: %v", key, err)
 					return false
 				}
 				if saved {
-					sc.fallbacksRev = newRev
-					sc.briefFallbacks = cur
+					sc.FallbacksRev = newRev
+					sc.BriefFallbacks = cur
 					return true
 				}
 				var fresh map[string]time.Time
-				freshRev, _, err := cas.SettingWithRevision(wctx, briefFallbacksKey, &fresh)
+				freshRev, _, err := cas.SettingWithRevision(wctx, schedule.BriefFallbacksKey, &fresh)
 				if err != nil {
 					s.logf("reload briefing fallback receipts after conflict: %v", err)
 					return false
@@ -483,24 +481,24 @@ func (p briefSchedulePort) ClaimFallbackReceipt(ctx context.Context, key string)
 				if fresh == nil {
 					fresh = map[string]time.Time{}
 				}
-				sc.fallbacksRev = freshRev
+				sc.FallbacksRev = freshRev
 				if _, exists := fresh[key]; exists {
-					sc.briefFallbacks = fresh
+					sc.BriefFallbacks = fresh
 					return false
 				}
 				cur = maps.Clone(fresh)
 				cur[key] = now
 			}
-			s.logf("briefing fallback receipt %s: %v", key, errScheduleCASConflict)
+			s.logf("briefing fallback receipt %s: %v", key, schedule.ErrScheduleCASConflict)
 			return false
 		}
-		if err := st.PutSetting(wctx, briefFallbacksKey, next); err != nil {
+		if err := st.PutSetting(wctx, schedule.BriefFallbacksKey, next); err != nil {
 			s.observeStoreWriteErr(err)
 			s.logf("briefing fallback receipt %s: %v", key, err)
 			return false
 		}
 	}
-	sc.briefFallbacks = next
+	sc.BriefFallbacks = next
 	return true
 }
 
@@ -533,11 +531,11 @@ func (p briefSchedulePort) ResolveFallbackTarget(ctx context.Context, task modap
 
 func (p briefSchedulePort) RetryNotStarted(taskID string, failed modapi.BriefScheduleRun) {
 	s := p.s
-	delay := runRetryDelay
+	delay := schedule.RunRetryDelay
 	if s.runRetry > 0 {
 		delay = s.runRetry
 	}
-	run := ScheduleRun{
+	run := schedule.ScheduleRun{
 		ID: failed.ID, RefID: failed.RefID, SessionID: failed.SessionID, MachineID: failed.MachineID,
 		Due: failed.Due, Retried: failed.Retried, Manual: failed.Manual,
 	}
@@ -546,12 +544,12 @@ func (p briefSchedulePort) RetryNotStarted(taskID string, failed modapi.BriefSch
 		defer timer.Stop()
 		<-timer.C
 		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cur, ok := s.retryStillDue(rctx, taskID, run)
+		cur, ok := s.schedule().RetryStillDue(rctx, taskID, run)
 		cancel()
 		if !ok {
 			return
 		}
-		if _, err := s.runTask(cur, failed.Due, time.Now(), false, true); err != nil {
+		if _, err := s.schedule().RunTask(cur, failed.Due, time.Now(), false, true); err != nil {
 			s.logf("task %s briefing retry: %v", taskID, err)
 		}
 	}()
@@ -591,8 +589,8 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 	st, err := s.chat().Status(ctx)
 	ready := err == nil && st.Ready
 	s.larkModule().WorkbenchOn(st.Features, ready)
-	_, delivery := s.taskDeliveryForConversation(ctx, req.Device.ID, req.Run.SessionID)
-	if ready && (st.Features.Pushes || isFeishuThreadDelivery(delivery)) {
+	_, delivery := s.schedule().TaskDeliveryForConversation(ctx, req.Device.ID, req.Run.SessionID)
+	if ready && (st.Features.Pushes || schedule.IsFeishuThreadDelivery(delivery)) {
 		// The fallback has no assistant answer of its own. Track the failed turn that is actually last, so a transient
 		// Feishu failure can retry, but a newer answer still makes this old occurrence too late to post.
 		_, answer, turn, _ := s.channelLastTurnOf(ctx, req.Device.ID, req.Run.SessionID)
@@ -684,13 +682,13 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 
 // scheduledTaskSpace is the space of scheduled task id ("" the main one) and whether the task is known.
 func (s *Service) scheduledTaskSpace(ctx context.Context, id string) (string, bool) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return "", false
 	}
-	defer sc.mu.Unlock()
-	if i := sc.indexLocked(id); i >= 0 {
-		return sc.tasks[i].Space, true
+	defer sc.Mu.Unlock()
+	if i := sc.IndexLocked(id); i >= 0 {
+		return sc.Tasks[i].Space, true
 	}
 	return "", false
 }

@@ -13,11 +13,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A todo's decision record (#1618, docs/assistant/todos.md "Decision records"): the calls the user made on it, written by hand in the
@@ -272,6 +275,19 @@ func decisionNow() time.Time { return time.Now().UTC().Truncate(time.Microsecond
 // decisionText is a decision's text as kept: trimmed, at most decisionTextMax runes.
 func decisionText(s string) string { return clip(strings.TrimSpace(s), decisionTextMax) }
 
+// bindInteractionTodo fixes an interaction to the todo its agent owns at creation, or restores its recorded binding.
+func (s *Service) bindInteractionTodo(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	recorder, _ := s.store().(interactionRecorder)
+	return askround.BindInteraction(ctx, recorder, ix, historyTimeout, func(ctx context.Context) (wireids.TodoID, error) {
+		if err := s.ensureTodosLoaded(ctx); err != nil {
+			return "", err
+		}
+		s.todos.mu.RLock()
+		defer s.todos.mu.RUnlock()
+		return wireids.TodoID(s.todos.activeBySession[[2]string{ix.MachineID, ix.SessionID}]), nil
+	}, s.logf)
+}
+
 // cardDecisions: the user answered a question card (interaction.resolved); when its agent works on a todo, each
 // answered question is a decision of that todo. Only Claude Code's option questions (AskUserQuestion) count: approvals
 // and permissions are not decisions about the work, and a dismissed or failed card answered nothing.
@@ -280,24 +296,18 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 		s.logf("entries: card answer could not be recorded: %v", err)
 	}
 	st := s.todoDB()
-	if st == nil || status != "resolved" || r.Dismiss || ix.Kind != proto.IxQuestion || len(r.Answers) == 0 {
+	if st == nil {
 		return
 	}
-	if r.AnsweredBy != "" || r.Late {
-		// Not one the user made on the card: the assistant's call for them (delegate.go; "Change answer" is theirs), a
-		// recommendation taken at a deadline, the terminal's, or an answer that came after the card expired.
+	todo, ok := askround.DecisionTodo(ix, r, status)
+	if !ok {
 		return
 	}
+	todoID := string(todo)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		s.logf("decisions: card %s: todos not loaded: %v", ix.ID, err)
-		return
-	}
-	s.todos.mu.RLock()
-	todoID := s.todos.activeBySession[[2]string{ix.MachineID, ix.SessionID}]
-	s.todos.mu.RUnlock()
-	if todoID == "" {
 		return
 	}
 	at := decisionNow()
@@ -325,9 +335,8 @@ func (s *Service) cardDecisions(ctx context.Context, ix proto.Interaction, r pro
 	}
 }
 
-// agentDecisionTool runs todo_decisions / todo_decision_add for agent machine/session (#5279): the decisions of the
-// open todo it works on, read or noted by it. The todo is the agent's own (activeBySession), never one it names:
-// an agent cannot read or write another todo's decisions.
+// agentDecisionTool runs todo_decisions / todo_decision_add / todo_visual for agent machine/session (#5279, #23675).
+// The todo is the agent's own (activeBySession), never one it names: it cannot read or write another todo.
 func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name string, args json.RawMessage, now time.Time) (string, error) {
 	if session == "" { // an older node names no session for these tools
 		return "", errors.New("Persona could not tell which agent session is calling (the node on this machine may be older than the hub)")
@@ -340,6 +349,9 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "", errTodosUnavailable
 	}
 	t, ok := s.openTodoOfAgent(machine, session)
+	if name == "todo_visual" {
+		return visual.AgentTool(ctx, st, t, ok, machine, session, args, now)
+	}
 	if !ok {
 		return "You are not working on an open todo: there are no decisions to read or note.", nil
 	}

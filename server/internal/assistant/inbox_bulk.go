@@ -350,7 +350,8 @@ func (s *Service) InboxTaskSources(ctx context.Context, ids []assistantwire.Exte
 			event.Title = clipRunesTo(strings.TrimSpace(it.Title), 200)
 			event.Summary = strings.TrimSpace(firstNonEmpty(it.Summary, it.Preview))
 			event.Path = slices.Clone(event.Path)
-			items = append(items, taskapp.NewInboxSource(event, assistantwire.TaskInboxVersion(inboxVersion(it)), it.Source))
+			version := assistantwire.TaskInboxVersion(inboxVersion(it))
+			items = append(items, taskapp.NewInboxSource(event, version, it.Source, it.entityContext()))
 		}
 	}
 	return items, nil
@@ -440,6 +441,16 @@ func (s *Service) SyncInboxTaskLink(ctx context.Context, item assistantwire.Exte
 					w = beginWrite(it)
 				}
 				it.TodoForward = nil
+				changed = true
+			}
+			if it.Follow != nil && it.Follow.TargetKind == assistantwire.FollowTargetTask && it.Follow.TaskID == clearTask {
+				if w == nil {
+					w = beginWrite(it)
+				}
+				it.Follow = nil
+				if it.Handling != nil && it.Handling.State == HandlingWaiting {
+					b.setHandling(it, HandlingDone, "", time.Now())
+				}
 				changed = true
 			}
 		}

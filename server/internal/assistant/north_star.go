@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -198,7 +199,7 @@ func (s *Service) recordManagerSend(machine string, p map[string]any, res []byte
 // appSendRefused: the manager refused an app's message to one of its conversations before the hub sent it
 // (SendParams), so the hub never tells ConversationSent; it is a failed resume all the same.
 func (s *Service) appSendRefused(machine, session string, err error) {
-	s.availOwnerFailed(machine, session) // availability.go
+	s.availability().AvailOwnerFailed(machine, session) // availability/availability.go
 	s.recordSendAsync(machine, session, "resume", originApp, false, outcomeFailed, errCode(err), err.Error())
 }
 
@@ -227,7 +228,7 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 		outcome = outcomeUnknown
 	}
 	if outcome == outcomeFailed {
-		s.availOwnerFailed(r.MachineID, r.SessionID) // nothing was sent: no reply to wait for (availability.go)
+		s.availability().AvailOwnerFailed(r.MachineID, r.SessionID) // nothing was sent: no reply to wait for (availability/availability.go)
 	}
 	// A direction's notes block counts as given only once the node took the send (direction_notes.go).
 	s.notesOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome != outcomeFailed)
@@ -478,21 +479,21 @@ func readNorthStar(ctx context.Context, st northStarStore, q northStarQuery) (No
 		SessionID string    `json:"session_id"`
 		Error     string    `json:"error"`
 	}
-	if _, err := st.Setting(ctx, runsKey, &runs); err != nil {
+	if _, err := st.Setting(ctx, schedule.RunsKey, &runs); err != nil {
 		return ns, err
 	}
 	var attempts []nsAttempt
-	truncated := len(runs) >= maxRuns && !recorded(q.Since)
+	truncated := len(runs) >= schedule.MaxRuns && !recorded(q.Since)
 	for _, r := range runs {
 		if r.At.Before(q.Since) {
 			truncated = false // the kept runs reach back past the window's start
 		}
 		role := roles.of(r.SessionID)
-		if role == "" || r.At.Before(q.Since) || r.At.After(q.Until) || recorded(r.At) || (r.Status != runOK && r.Status != runFailed) {
+		if role == "" || r.At.Before(q.Since) || r.At.After(q.Until) || recorded(r.At) || (r.Status != schedule.RunOK && r.Status != schedule.RunFailed) {
 			continue
 		}
 		a := nsAttempt{At: r.At, SessionID: r.SessionID, Role: role, Op: "resume", Origin: originScheduledRun, Outcome: outcomeOK}
-		if r.Status == runFailed {
+		if r.Status == schedule.RunFailed {
 			a.Outcome, a.Reason = outcomeFailed, sendReason("", r.Error)
 		}
 		attempts = append(attempts, a)
@@ -514,7 +515,7 @@ func readNorthStar(ctx context.Context, st northStarStore, q northStarQuery) (No
 		attempts = append(attempts, nsAttempt{At: e.At, SessionID: e.SessionID, Role: role, Op: str("op"), Origin: str("origin"),
 			Build: str("build"), Outcome: str("outcome"), Reason: str("reason")})
 	}
-	ns.Availability = availability(q, roles, attempts, ns.RecordingSince)
+	ns.Availability = northStarAvailability(q, roles, attempts, ns.RecordingSince)
 	if truncated {
 		ns.Availability.Gaps = append(ns.Availability.Gaps, "scheduled_runs_truncated") // only the newest maxRuns are kept
 	}
@@ -739,7 +740,7 @@ func interruptions(q northStarQuery, roles convRoles, cards []db.NorthStarCard, 
 	return in
 }
 
-func availability(q northStarQuery, roles convRoles, attempts []nsAttempt, recordingSince *time.Time) Availability {
+func northStarAvailability(q northStarQuery, roles convRoles, attempts []nsAttempt, recordingSince *time.Time) Availability {
 	av := Availability{Conversations: []AvailabilityConversation{}, ByOp: map[string]*Tally{}, ByRole: map[string]*Tally{},
 		ByOrigin: map[string]*Tally{}, ByBuild: map[string]*Tally{}, Failures: []FailureReason{}, FailuresByRole: map[string]map[string]int{}, Gaps: []string{}}
 	if roles.Main != "" {
@@ -1081,7 +1082,7 @@ func (b briefNorthStar) body(lines []string) modapi.BriefBodyNorthStar {
 // with the north star; a daily report (Task.Report, such as a dot's) has the north star's lines alone; any other task
 // none. Without the briefing module (modules.go) a routine with facts on opens with none, and a daily report with the
 // north star's lines alone, keeping no snapshot for a fallback.
-func (s *Service) runFacts(ctx context.Context, t Task, now time.Time) string {
+func (s *Service) runFacts(ctx context.Context, t schedule.Task, now time.Time) string {
 	switch {
 	case !s.briefingOn():
 		if t.Report {

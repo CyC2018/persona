@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -255,8 +257,8 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 			Machine:        "server",
 			ConversationID: "main-chat",
 			ExpectedEpoch:  1, // stale: current epoch is 2
-			Before:         conversationExecution{Machine: "server", Launcher: "claude", PermissionMode: "default"},
-			Target:         conversationExecution{Machine: "backup-b", Launcher: "claude", PermissionMode: "default"},
+			Before:         models.ConversationExecution{Machine: "server", Launcher: "claude", PermissionMode: "default"},
+			Target:         models.ConversationExecution{Machine: "backup-b", Launcher: "claude", PermissionMode: "default"},
 			OperationID:    "stale-op",
 			Outcome:        conversationSwitchQueued,
 		}},
@@ -310,7 +312,7 @@ func TestMachineFallbackDoesNotMove(t *testing.T) {
 			if batches := machineFallbackBatches(t, r.s); len(batches) != 0 {
 				t.Fatalf("expected no failover batches, got %+v", batches)
 			}
-			if got := r.s.taskMachine(ctx, Task{ID: "t1"}); got != "server" {
+			if got := r.s.schedule().TaskMachine(ctx, schedule.Task{ID: "t1"}); got != "server" {
 				t.Fatalf("expected taskMachine to remain server, got %q", got)
 			}
 		})
@@ -332,15 +334,15 @@ func TestMachineFallbackScheduleRoutineFallback(t *testing.T) {
 	r.s.noteNodeOffline("server", time.Now().Add(-10*time.Minute))
 
 	// Unbound routine falls back to work-pc (legacy WorkMachines is treated as personal).
-	if got := r.s.taskMachine(ctx, Task{ID: "unbound"}); got != "work-pc" {
+	if got := r.s.schedule().TaskMachine(ctx, schedule.Task{ID: "unbound"}); got != "work-pc" {
 		t.Fatalf("expected unbound routine to fall back to work-pc, got %q", got)
 	}
 	// Routine pinned to a specific machine stays pinned.
-	if got := r.s.taskMachine(ctx, Task{ID: "pinned-machine", ExecutionMachineID: "server"}); got != "server" {
+	if got := r.s.schedule().TaskMachine(ctx, schedule.Task{ID: "pinned-machine", ExecutionMachineID: "server"}); got != "server" {
 		t.Fatalf("expected machine-pinned routine to stay on server, got %q", got)
 	}
 	// Routine pinned to a local directory stays pinned.
-	if got := r.s.taskMachine(ctx, Task{ID: "pinned-cwd", Cwd: "/tmp/repo"}); got != "server" {
+	if got := r.s.schedule().TaskMachine(ctx, schedule.Task{ID: "pinned-cwd", Cwd: "/tmp/repo"}); got != "server" {
 		t.Fatalf("expected cwd-pinned routine to stay on server, got %q", got)
 	}
 }

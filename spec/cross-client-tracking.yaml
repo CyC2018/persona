@@ -1,5 +1,74 @@
 schema_version: 1
 items:
+  - id: labeled-task-deliverables
+    title: Multiple labeled links on task conclusion and decision cards
+    priority: P1
+    kind: sync-fix
+    client_changes:
+      - Preserve optional links on task asks and delegated interactions while retaining the legacy single URL.
+      - Show each safe labeled deliverable as an independently actionable destination.
+    impact: Owners cannot inspect every deliverable when one task spans multiple repositories if a client retains only the primary URL.
+    rollout: Additive optional links field; absent or empty lists retain the legacy link. Draft implementation requires native and deployed acceptance before release.
+    clients:
+      server:
+        status: gap
+        note: Draft implementation shares the visual-evidence link value, stores task links and projects delegated links; local verification in progress, not deployed.
+      web:
+        status: gap
+        note: Draft renderer and local full-app mobile/desktop light/dark screenshots with synthetic data; no live acceptance yet.
+      ios:
+        status: gap
+        note: Draft handwritten models and shared link rows; code and unit tests only, not run on macOS; runtime evidence is an accepted delivery gap.
+      android:
+        status: gap
+        note: Draft models and shared link actions cover task asks, stored briefings, decision queues and escalated cards; focused contract, projection, Compose action and chat compilation tests pass on the merged tree, with no device or deployed acceptance.
+      harmony:
+        status: gap
+        note: Generated link contract only; existing single-link rendering remains compatible but does not display all structured links.
+    exit_bar: Task-review and escalated cards retain every labeled destination, pass compatibility and remove-implementation regression checks, and receive native plus deployed visual acceptance.
+    evidence:
+      issues: [22595]
+      paths:
+        - schema/wire/card-links.schema.json
+        - server/internal/assistant/card_links.go
+        - web/src/views/assistant/EvidenceLink.tsx
+        - apple/Persona/Views/Interactions/DelegateViews.swift
+  - id: settings-v2
+    title: Settings v2 preview
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read the assistant-scoped `settings_v2` preference and save it from Labs with an explicit manager.
+      - Group settings into Preferences, Intelligence, Capabilities, and System, with shared search across visible destinations.
+    impact: People who opt in can use the same settings categories across devices and switch back through Labs.
+    rollout: The preview is off by default. Hubs that omit `settings_v2` do not offer the experiment.
+    clients:
+      server:
+        status: experiment
+        note: Returns a boolean on the assistant profile and accepts a sparse manager-scoped write.
+      web:
+        status: experiment
+        note: Labs enables the Settings v2 shell with category navigation and search.
+      ios:
+        status: experiment
+        note: Labs reads and writes `settings_v2`; when enabled, `SettingsV2Home` and `SettingsV2CategoryView` render the native 4-group shell with Hub status badge, assistant scope context, modified-only filter, and cross-category search, falling back unchanged to legacy Settings when off.
+      android:
+        status: gap
+        note: The Settings v2 preview is not available.
+      harmony:
+        status: gap
+        note: The Settings v2 preview is not available.
+    exit_bar: Native Settings v2 uses the assistant preference and exposes existing settings through categories and direct search.
+    evidence:
+      issues: [24134]
+      paths:
+        - server/internal/assistant/profile_write.go
+        - web/src/views/settings-v2/registry.ts
+        - apple/Persona/Views/Settings/LabsSettingsView.swift
+        - apple/Persona/Views/Settings/SettingsV2Registry.swift
+        - apple/Persona/Views/Settings/SettingsV2View.swift
+        - apple/Persona/Views/Settings/SettingsView.swift
+
   - id: tasks-kernel
     title: Core Tasks, personal to-dos, and task workspace split
     priority: P1
@@ -395,7 +464,7 @@ items:
       issues: [18026, 23392]
       paths:
         - server/internal/cronrule/cronrule.go
-        - server/internal/assistant/schedule_cron.go
+        - server/internal/assistant/schedule/schedule_cron.go
         - web/src/views/assistant/cron-schedule.ts
         - web/src/views/assistant/CronScheduleFields.tsx
         - apple/Packages/PersonaNavigationSchedules/Sources/PersonaNavigationSchedules/CronSchedule.swift
@@ -775,3 +844,54 @@ items:
         - harmony/entry/src/main/ets/models/AssistantWatchesModel.ets
         - harmony/entry/src/main/ets/components/AssistantWatchesPage.ets
         - harmony/tests/wave31a-watching-for-you.test.mjs
+
+  - id: file-archive-preview
+    title: Read-only archive directory tree and single-entry preview (`file_archive`)
+    priority: P2
+    kind: feature
+    client_changes:
+      - Gate archive inspection on the hub `file_archive` capability (`GET /api/v1/machines/{mid}/file/archive` and `/file/archive/entry`); fall back to whole-archive download when `file_archive` is absent or the node returns `409 node_outdated`.
+      - Display a collapsible directory tree (name, size, modified time, symlink/encrypted indicators) and let users preview an individual entry with existing viewers or download either one entry or the whole archive.
+      - Never expose raw internal RPC names or error codes in user-facing copy; ship localized strings in `en`, `zh-Hans` and `ja`.
+    impact: Without native archive browsing, mobile clients show an archive icon with whole-file download only, requiring users to download the entire archive to inspect its contents.
+    rollout: No setting. Capability-gated via `file_archive` in hub `hello` and node capabilities; older hubs and nodes keep the existing download-only behavior.
+    clients:
+      server:
+        status: shipped
+        note: Node RPCs `file.archive_list` and `file.archive_entry` plus hub routes `GET /api/v1/machines/{mid}/file/archive` and `/file/archive/entry`, gated by `file_archive` with traversal/symlink/bomb/encryption guards.
+      web:
+        status: shipped
+        note: Lazy-loaded `ArchiveView` in session file preview and machine file browser with collapsible virtualized tree, single-entry preview/download, and whole-archive fallback.
+      ios:
+        status: shipped
+        note: "`ArchivePreview.swift`, `ArchiveFileView.swift`, and `FileViewer.swift` gate archive browsing on `file_archive`, render the collapsible directory tree off the main actor with encrypted/symlink/too-large markers and search filter, open individual entries in existing previewers with single-entry and whole-archive download/share, localize plain-language errors in en/zh-Hans/ja, and fall back to download-only on older hubs/nodes."
+      android:
+        status: gap
+        note: Planned as a separate follow-up issue after server, web and iOS land.
+      harmony:
+        status: shipped
+        note: "`ArchivePreviewView` (backed by `FileArchive.ts`, `SessionWorkspace`, `SessionTools`, and `RemoteDocumentPage`) renders a filterable collapsible directory tree, single-entry preview (`RichFileContentView` / `previewDocument`) and download, plain-language localized errors, and whole-archive download fallback when `file_archive` is absent or the node returns `409 node_outdated` (#24113)."
+    exit_bar: Android renders an archive directory tree and previews/downloads individual entries against the `file_archive` hub routes with download-only fallback on older hubs/nodes.
+    evidence:
+      issues: [23801, 24113]
+      paths:
+        - server/internal/proto/archive.go
+        - server/internal/proto/features_file_archive.go
+        - server/internal/nodeproto/file_archive.go
+        - server/internal/node/file_archive.go
+        - server/internal/hub/archive.go
+        - web/src/views/session/files/archive.ts
+        - web/src/views/session/files/ArchiveView.tsx
+        - apple/Persona/Views/Chat/ArchivePreview.swift
+        - apple/Persona/Views/Chat/ArchiveFileView.swift
+        - apple/Persona/Views/Chat/FileViewer.swift
+        - apple/PersonaTests/ArchivePreviewTests.swift
+        - harmony/entry/src/main/ets/core/FileArchive.ts
+        - harmony/entry/src/main/ets/components/ArchivePreviewView.ets
+        - harmony/entry/src/main/ets/components/RemoteDocumentPage.ets
+        - harmony/entry/src/main/ets/components/SessionTools.ets
+        - harmony/entry/src/main/ets/models/SessionWorkspace.ets
+        - harmony/tests/archive-preview.test.mjs
+        - docs/protocol/protocol.md
+        - docs/web/web.md
+        - docs/apple/ios.md

@@ -22,6 +22,18 @@ const agentSessions: Session[] = [
 ];
 
 describe("buildUnifiedNotifications", () => {
+  it.each(["plan", "elicitation"] as const)("keeps the original kind of a resolved %s interaction", (kind) => {
+    const [item] = buildUnifiedNotifications({
+      notifications: [], pendingInteractions: [], todos: [],
+      interactionHistory: [{
+        interaction: { id: "ix_resolved", kind, machine_id: "m1", session_id: "agent-1", created_at: "2026-12-01T09:00:00Z" },
+        status: "resolved",
+        resolution: { allow: true },
+      }],
+    });
+    expect(item).toMatchObject({ kind: "interaction", interactionKind: kind, status: "handled" });
+  });
+
   it("keeps a permission card's allow or decline and where it was answered (#22663)", () => {
     const card = (id: string): Interaction => ({
       id,
@@ -237,14 +249,11 @@ describe("buildUnifiedNotifications", () => {
     expect(routePath(resolvedTodo.secondaryLink!.route)).toBe("/persona/dir-release?machine=mac-1");
     expect(resolvedTodo.outcomeKind).toBe("accepted");
 
-    // Filters
-    expect(filterUnifiedNotifications(result, "unhandled").map((x) => x.id)).toEqual(["ntf:ntf_1"]);
-    expect(filterUnifiedNotifications(result, "handled").map((x) => x.id)).toEqual([
-      "ix:ix_done",
-      "ntf:run:r1",
-      "todo:todo_resolved_decision",
-    ]);
-    expect(filterUnifiedNotifications(result, "all", "routine_push").map((x) => x.id)).toEqual(["ntf:run:r1"]);
+    // The kind filter, the only one History has (#23235): All keeps every record, in order.
+    expect(filterUnifiedNotifications(result, "all").map((x) => x.id)).toEqual(result.map((x) => x.id));
+    expect(filterUnifiedNotifications(result).map((x) => x.id)).toEqual(result.map((x) => x.id));
+    expect(filterUnifiedNotifications(result, "routine_push").map((x) => x.id)).toEqual(["ntf:run:r1"]);
+    expect(filterUnifiedNotifications(result, "notify_user").map((x) => x.id)).toEqual(["ntf:ntf_1"]);
   });
 });
 
@@ -287,6 +296,21 @@ describe("a card that asked several questions (#23282)", () => {
     expect(item.outcomeText).toBe("Project B：Yes · Later");
   });
 
+  it("gives the details panel each question with its own answer, in the questions' order (#23839)", () => {
+    const item = build(card({
+      "Which option for project C?": "Option 3",
+      "Which option for project A?": "Option 1",
+      "Which option for project B?": "Option 2",
+    }));
+    expect(item.answers).toEqual([
+      { label: "Project A：Which option for project A?", answer: "Option 1" },
+      { label: "Project B：Which option for project B?", answer: "Option 2" },
+      { label: "Project C：Which option for project C?", answer: "Option 3" },
+    ]);
+    // a question card asks for nothing to run, so there is nothing to show as it came
+    expect(item.raw).toBeUndefined();
+  });
+
   it("leaves a one-question card as it was", () => {
     const one = card({ "Which option for project A?": "Option 1" });
     one.interaction = { ...one.interaction, questions: [one.interaction.questions![0]] };
@@ -294,6 +318,52 @@ describe("a card that asked several questions (#23282)", () => {
     expect(item.title).toBe("Project A");
     expect(item.summary).toBe("Which option for project A?");
     expect(item.outcomeText).toBe("Option 1");
+  });
+});
+
+describe("where an answered card came from (#23839)", () => {
+  const rec = (over: Partial<Interaction>): InteractionHistoryRecord => ({
+    interaction: { id: "ix_from", kind: "permission", machine_id: "mac-1", tool_name: "Bash", created_at: "2026-12-01T09:00:00Z", ...over } as Interaction,
+    status: "resolved",
+    resolved_at: "2026-12-01T09:01:00Z",
+    resolution: { allow: true },
+  });
+  const build = (r: InteractionHistoryRecord) =>
+    buildUnifiedNotifications({ notifications: [], pendingInteractions: [], interactionHistory: [r], todos: [], conversations, agentSessions, machines })[0];
+
+  it("is the session's name as the record carries it when this client has not loaded that session", () => {
+    expect(build(rec({ session_id: "s-unknown", session_title: "Moving the blog to Astro" })).sourceLabel).toBe("Moving the blog to Astro");
+  });
+
+  it("is the machine's name when the record carries none", () => {
+    expect(build(rec({ session_id: "s-unknown" })).sourceLabel).toBe("Studio Mac");
+  });
+
+  it("prefers the conversation this client knows over the record's own name", () => {
+    expect(build(rec({ session_id: "chat-main", session_title: "Stale title" })).sourceLabel).toBe("Main chat");
+  });
+});
+
+describe("what a permission card asked for (#23839)", () => {
+  it("is the tool's name over its input, for the details panel", () => {
+    const rec: InteractionHistoryRecord = {
+      interaction: {
+        id: "ix_perm",
+        kind: "permission",
+        machine_id: "mac-1",
+        session_id: "agent-1",
+        tool_name: "todo_complete",
+        tool_input: { id: "td_42", title: "Tidy the reading notes" },
+        created_at: "2026-12-01T09:00:00Z",
+      } as Interaction,
+      status: "resolved",
+      resolved_at: "2026-12-01T09:01:00Z",
+      resolution: { allow: true },
+    };
+    const item = buildUnifiedNotifications({ notifications: [], pendingInteractions: [], interactionHistory: [rec], todos: [], conversations, agentSessions, machines })[0];
+    expect(item.raw).toBe('todo_complete\n{\n  "id": "td_42",\n  "title": "Tidy the reading notes"\n}');
+    expect(item.outcomeKind).toBe("allowed");
+    expect(item.answers).toEqual([]);
   });
 });
 

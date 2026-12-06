@@ -687,11 +687,13 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			b.setQueuedLocked(to, all)
 			b.mu.Unlock()
 			s.publish(ctx)
+			if msg.failedStartWake() {
+				s.drainIfIdle(ctx, toMachine, to)
+			}
 			return true
 		}
 	}
-	msg.Text, msg.Urgent = render(entries), anyDecision(kept)
-	msg.Signals = encodeDigestSignals(kept)
+	msg.Text = render(entries)
 	if managed {
 		msg.TodoDeliveryID = relayMsgID(to, msg)
 	}
@@ -773,6 +775,7 @@ func (b *superviseBook) setQueuedLocked(to string, list []superviseSignal) {
 func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 	return relayMsg{
 		From: superviseTool, FromTitle: "督办", Tool: superviseTool, At: now.UTC(), Urgent: anyDecision(kept),
+		Signals:   encodeDigestSignals(kept),
 		Interject: slices.ContainsFunc(kept, func(g superviseSignal) bool { return g.Kind == sigDecisionReply }),
 	}
 }
@@ -1587,6 +1590,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 	}
 	if last.SessionID != "" {
+		e.LastAt = last.UpdatedAt
 		e.Session = short(last.SessionID)
 		e.AgentID = last.SessionID
 		if m, ok := s.device(ctx, last.MachineID); ok {
@@ -1598,6 +1602,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		} else if g.Kind == sigReview || g.Kind == sigIdle || g.Kind == sigUnjudged || g.Kind == sigOutageRecovery {
 			if answer := s.lastTurnAnswer(ctx, last.MachineID, last.SessionID); answer != "" {
 				text = answer
+				e.LastFromTurn = true
 			}
 		}
 		// The files it handed over, copied to this conversation's computer (task_files.go, #10511); the receipt path
@@ -1698,10 +1703,15 @@ func (s *Service) setEntryOrigin(ctx context.Context, t Todo, web string, e *pro
 
 // ---- the main conversation's pushes ----
 
-// shouldHoldSupervisionPushes reports whether a supervision relay to conversation to should hold the turn's finish
-// push. Main chat, direction leads, and the background supervisor always hold pushes; a side conversation holds
-// info-level and routine monitoring rounds, and lets user-level supervision rounds push the owner.
+// shouldHoldSupervisionPushes reports whether a supervision or internal card-review relay to conversation to should
+// hold the turn's finish push. Internal routed card reviews always hold pushes so the turn stays silent unless the
+// reviewer explicitly escalates or notifies the owner. Main chat, direction leads, and the background supervisor always
+// hold supervision pushes; a side conversation holds info-level and routine monitoring rounds, and lets user-level
+// supervision rounds push the owner.
 func (s *Service) shouldHoldSupervisionPushes(ctx context.Context, to string, msg relayMsg) bool {
+	if msg.standalonePermission() {
+		return true
+	}
 	if msg.Tool != superviseTool {
 		return false
 	}

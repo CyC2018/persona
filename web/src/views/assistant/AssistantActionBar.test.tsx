@@ -7,6 +7,7 @@ import { getFeedState, loadFeed, type FeedItem, type TaskPlan } from "../../lib/
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { setAgentOpenMode } from "../../lib/agent-open";
+import { writeReviewReportLab } from "../../lib/labs";
 import { closePanel, getPanel } from "../../lib/panel";
 import { loadPages } from "../../lib/lazy-page";
 import { getSession, getState, putTodo, refresh, refreshTodos, reset, upsertSession } from "../../lib/store";
@@ -79,6 +80,7 @@ beforeEach(async () => {
 afterEach(() => {
   vi.useRealTimers();
   act(() => root.unmount());
+  writeReviewReportLab(false);
   host.remove();
   history.replaceState(null, "", "/");
   setAgentOpenMode("panel");
@@ -1102,6 +1104,18 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(time("task:todo_ask_q1")).toBe(t("assistant-tasks.time_asked", { when: yesterday }));
   });
 
+  it("draws Later and Don't handle as the hub declares them, Don't handle disabled where it would be refused (#24222)", async () => {
+    const card = { card_class: "answer" as const, actions: [{ key: "later" as const }, { key: "dismiss" as const, disabled: true }] };
+    const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at, card };
+    todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
+    await act(async () => putTodo(todo));
+    await act(async () => { entry("needs").click(); await import("./TaskDecision"); });
+    await openRows();
+    const row = host.querySelector('[data-brief-row="accept"]')!;
+    expect(row.querySelector<HTMLButtonElement>('[data-testid="decision-later"]')?.disabled).toBe(false);
+    expect(row.querySelector<HTMLButtonElement>('[data-testid="decision-dismiss"]')?.disabled).toBe(true);
+  });
+
   it("removes a directly finished decision from Needs you without sending or accepting anything", async () => {
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
@@ -1128,6 +1142,46 @@ describe("Assistant Needs you / In progress trays", () => {
     const request = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === "PATCH")!;
     expect(JSON.parse(String(request[1]?.body))).toEqual({ done: true });
     expect(writes.filter((path) => /accept|message|resume/.test(path))).toEqual([]);
+  });
+
+  it("explains the automatic review and shows the current checks with a separate conversation action in Labs", async () => {
+    todo = { ...todo, supervision: {
+      supervisor: conversation, state: "pending_review", done_when: ["Open the draft", "Check the dates"],
+      criteria: [{ criterion: "Open the draft", state: "met" }, { criterion: "Check the dates", state: "pending" }],
+    } };
+    await act(async () => {
+      upsertSession({ machine_id: "demo", session_id: "worker", state: "idle", status: "idle", updated_at: at } as Session);
+      putTodo(todo);
+      root.render(<StrictMode><AssistantActionBar conversation={conversation} replying /></StrictMode>);
+    });
+    await act(async () => entry("review").click());
+    const row = () => host.querySelector<HTMLElement>("section [data-task-slot]")!;
+    expect(entry("review").textContent).toContain(t("assistant-tasks.tray_review"));
+    expect(row().tagName).toBe("BUTTON");
+
+    act(() => { writeReviewReportLab(true); });
+    expect(entry("review").textContent).toContain(t("assistant-tasks.tray_review_assistant"));
+    expect(host.querySelector("section")?.textContent).toContain(t("assistant-tasks.review_automatic"));
+    expect(row().tagName).toBe("DIV");
+    expect(row().textContent).toContain(t("assistant-tasks.review_after_reply"));
+    expect(row().textContent).toContain(t("assistant-tasks.review_checks_met", { count: "1/2" }));
+    expect(row().textContent).toContain("已满足 1/2 项");
+    const action = row().querySelector("button")!;
+    expect(action.textContent).toBe(t("assistant-tasks.review_open_conversation"));
+    expect(action.className).toContain("text-ink-2");
+    expect(getPanel()).toBeNull();
+    act(() => action.click());
+    expect(getPanel()).toEqual({ kind: "task", todo: todo.id });
+
+    act(() => {
+      root.render(<StrictMode><AssistantActionBar conversation={conversation} /></StrictMode>);
+    });
+    expect(row().textContent).toContain(t("assistant-tasks.review_waiting"));
+    act(() => putTodo({ ...todo, supervision: { ...todo.supervision!, auto_review: { id: "review", state: "running" } } }));
+    expect(row().textContent).toContain(t("assistant-tasks.review_checking"));
+    act(() => { writeReviewReportLab(false); });
+    expect(row().tagName).toBe("BUTTON");
+    expect(trays()).not.toContain(t("assistant-tasks.review_automatic"));
   });
 
   it("lists a task waiting for its supervisor's review under Persona reviewing, never Needs you, however long it waits (#8678)", async () => {
@@ -1878,8 +1932,9 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(card).not.toBeNull();
     // the card says the action in plain words; the command is under its raw details (#23300)
     expect(card.textContent).toContain(t("approval-action.action_send"));
-    act(() => card.querySelector<HTMLButtonElement>("button[aria-controls]")!.click());
-    expect(card.querySelector("[data-approval-command]")?.textContent).toContain("gh pr comment 12 --body done");
+    // Details opens beside the chat (a sheet here, #24195)
+    act(() => card.querySelector<HTMLButtonElement>("[data-testid=approval-details-toggle]")!.click());
+    expect(document.querySelector("[data-approval-command]")?.textContent).toContain("gh pr comment 12 --body done");
     const allow = [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("chat-interactions.allow"))!;
     expect(allow).toBeDefined();
     const before = writes.length;

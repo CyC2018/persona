@@ -11,10 +11,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Server-side decision-rights gate for notify_user and phone_notify when push grading is off (default):
@@ -40,6 +42,7 @@ type notifyGateDecision struct {
 	CappedLevel     string
 	HeldReason      string
 	ConsumeQuoteKey string
+	Hush            bool
 }
 
 // isDecisionGateHeldReason reports whether reason came from the default decision-rights gate (push grading off).
@@ -57,14 +60,11 @@ func isDecisionGateHeldReason(reason string) bool {
 // isOwnerSubscribedTask reports whether scheduled task t is an owner-subscribed routine, watch, or follow-up
 // reminder rather than a dashboard refresh, supervised to-do progress patrol, device workout report, or
 // internal background/inbox task.
-func isOwnerSubscribedTask(t Task) bool {
+func isOwnerSubscribedTask(t schedule.Task) bool {
 	if t.PageID != "" || t.TodoID != "" || t.WorkoutID != "" || t.Internal {
 		return false
 	}
-	if t.CreatedBy == "device" {
-		return false
-	}
-	return true
+	return t.CreatedBy != "device"
 }
 
 // isInternalScheduleCaller reports whether session is an internal non-owner conversation (Inbox AI twin or
@@ -83,15 +83,15 @@ func (s *Service) isInternalScheduleCaller(ctx context.Context, machine, session
 // ownerSubscribedScheduledTask reports whether (machine, session) is currently executing an owner-subscribed
 // scheduled or watch task: either the task's own conversation (RunSessionID / OriginTask) or an active
 // scheduled round in a source conversation (liveRound or a recent un-ended same-chat ScheduleRun).
-func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, session string, now time.Time) (Task, bool) {
+func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, session string, now time.Time) (schedule.Task, bool) {
 	if session == "" {
-		return Task{}, false
+		return schedule.Task{}, false
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	// Check live round first (does not require holding sc.mu across helpers).
-	round, hasLiveRound := s.liveRound(machine, session, now)
+	round, hasLiveRound := s.schedule().LiveRound(machine, session, now)
 	var originTaskID string
 	if origins, ok := s.conversationOrigins(); ok {
 		if o, found := origins[session]; found && o.origin == OriginTask && (machine == "" || o.machine == "" || o.machine == machine) {
@@ -99,38 +99,38 @@ func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, ses
 		}
 	}
 
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
-		return Task{}, false
+		return schedule.Task{}, false
 	}
-	defer sc.mu.Unlock()
+	defer sc.Mu.Unlock()
 
 	// 1. Dedicated task conversation (RunSessionID).
-	for _, t := range sc.tasks {
+	for _, t := range sc.Tasks {
 		if t.RunSessionID == session && (machine == "" || t.RunMachineID == "" || t.RunMachineID == machine) {
 			return t, isOwnerSubscribedTask(t)
 		}
 	}
 	// 2. Active scheduled round currently running in this conversation (same-chat follow-up or watch).
 	if hasLiveRound {
-		if i := sc.indexLocked(round.task); i >= 0 {
-			t := sc.tasks[i]
+		if i := sc.IndexLocked(round.Task); i >= 0 {
+			t := sc.Tasks[i]
 			return t, isOwnerSubscribedTask(t)
 		}
 	}
 	// 3. FreshEachRun or rotated conversation whose recorded origin is OriginTask.
 	if originTaskID != "" {
-		if i := sc.indexLocked(originTaskID); i >= 0 {
-			t := sc.tasks[i]
+		if i := sc.IndexLocked(originTaskID); i >= 0 {
+			t := sc.Tasks[i]
 			return t, isOwnerSubscribedTask(t)
 		}
 	}
 	// 4. Post-restart fallback for a same-chat follow-up whose liveRound was cleared before turn end.
-	endedAt := sc.endedRounds[roundKey(machine, session)]
-	var bestRun ScheduleRun
-	var bestTask Task
+	endedAt := sc.EndedRounds[schedule.RoundKey(machine, session)]
+	var bestRun schedule.ScheduleRun
+	var bestTask schedule.Task
 	foundRun := false
-	for _, run := range sc.runs {
+	for _, run := range sc.Runs {
 		if !scheduleRunEligible(run) || run.At.IsZero() || !scheduleRunMatchesSession(run, machine, session) {
 			continue
 		}
@@ -138,14 +138,14 @@ func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, ses
 			continue
 		}
 		delta := now.Sub(run.At)
-		if delta < -reportLead || delta > runWatchTimeout {
+		if delta < -reportLead || delta > schedule.RunWatchTimeout {
 			continue
 		}
-		idx := sc.indexLocked(run.RefID)
+		idx := sc.IndexLocked(run.RefID)
 		if idx < 0 {
 			continue
 		}
-		t := sc.tasks[idx]
+		t := sc.Tasks[idx]
 		if t.SessionID != session || t.RunSessionID != "" {
 			continue
 		}
@@ -156,7 +156,7 @@ func (s *Service) ownerSubscribedScheduledTask(ctx context.Context, machine, ses
 	if foundRun {
 		return bestTask, isOwnerSubscribedTask(bestTask)
 	}
-	return Task{}, false
+	return schedule.Task{}, false
 }
 
 // cappedNotifyLevel applies a track's push_cap (track_attention.go) to a notify_user or phone_notify level.
@@ -345,56 +345,34 @@ func (s *Service) classifyNotifyAlert(ctx context.Context, machine, session, raw
 	}
 }
 
-// evaluatePhoneNotifyGate applies the same push_cap, decision-rights gate, and
-// push-grading / attention-mode rules to phone_notify before calling AppPhone.
+// evaluatePhoneNotifyGate applies the same push_cap, decision-rights gate, effective
+// push-grading configuration, and attention-mode verdict to phone_notify as notify_user.
 func (s *Service) evaluatePhoneNotifyGate(ctx context.Context, machine, session, space, rawLevel, ownerQuote string, now time.Time) (allow bool, heldReason string, decision notifyGateDecision) {
 	decision = s.classifyNotifyAlert(ctx, machine, session, rawLevel, ownerQuote, "phone_notify", now)
-	if !s.quietModeOn(ctx) {
+	hello := s.hello(ctx)
+	attn := s.attentionNow(ctx)
+	if !hello.QuietPush && !attn.Active() {
 		if decision.GateClass == assistantwire.PushGateSilent {
 			return false, decision.HeldReason, decision
 		}
 		return true, "", decision
 	}
-	// Push grading or owner attention mode is on: mirror notify_user grading/attention behavior
-	// without ever being looser than the off-state decision-rights gate.
-	effective := decision.CappedLevel
-	if effective == "" {
-		if decision.GateClass == assistantwire.PushGateSubscribed {
-			effective = assistantwire.LevelP0
-		} else {
-			effective = assistantwire.LevelP1
-		}
+
+	cfg := assistantwire.DefaultPushGradingEffective()
+	baseCfg := assistantwire.DefaultPushGradingEffective()
+	if hello.PushGrading != nil {
+		cfg, baseCfg = hello.PushGrading.Effective, hello.PushGrading.Base
+	} else {
+		// An older hub sends only QuietPush. Keep its legacy behavior with the built-in defaults.
+		cfg.Enabled, baseCfg.Enabled = hello.QuietPush, hello.QuietPush
 	}
-	decision.CappedLevel = effective
-	if attn := s.attentionNow(ctx); attn.Active() {
-		v := assistantwire.DecideAttention(attn, assistantwire.AttentionPush{
-			Level:     effective,
-			Track:     space,
-			MachineID: machine,
-			SessionID: session,
-		})
-		if v.Hold {
-			return false, v.Reason, decision
-		}
-	}
-	if s.hello(ctx).QuietPush {
-		switch effective {
-		case assistantwire.LevelP0:
-			return true, "", decision
-		case assistantwire.LevelP2:
-			return false, "ln_p2_silent", decision
-		default:
-			if decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
-				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed {
-				return false, decision.HeldReason, decision
-			}
-			return false, "ln_p1_held", decision
-		}
-	}
-	if decision.GateClass == assistantwire.PushGateSilent {
-		return false, decision.HeldReason, decision
-	}
-	return true, "", decision
+	result := assistantwire.DecidePhoneNotify(assistantwire.PhoneNotifyDecisionInput{
+		Effective: cfg, Base: baseCfg, Attention: attn,
+		GateClass: decision.GateClass, CappedLevel: decision.CappedLevel, HeldReason: decision.HeldReason,
+		Track: space, MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), IsMain: s.isMain(ctx, session),
+	})
+	decision.CappedLevel, decision.Hush = result.Level, result.Hush
+	return result.Allow, result.HeldReason, decision
 }
 
 func decisionGateAnswerText(l i18n.Lang, reason string) string {
@@ -428,7 +406,8 @@ type phoneNotifyPropSchema struct {
 }
 
 // augmentPhoneNotifyTools adds the server-evaluated gate arguments (push_level, owner_quote) to the phone-advertised
-// phone_notify schema so strict MCP tool callers can supply them; fleet_tools strips both before calling AppPhone.
+// phone_notify schema so strict MCP tool callers can supply them; fleet_tools strips caller-supplied gate fields before
+// calling AppPhone and restores hush only from the server verdict.
 func augmentPhoneNotifyTools(tools []proto.Tool) []proto.Tool {
 	if len(tools) == 0 {
 		return tools

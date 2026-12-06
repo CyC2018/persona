@@ -1,3 +1,5 @@
+import { parseSettingsV2CategoryPage, settingsV2CategoryMeta } from './SettingsV2Registry.ts';
+
 /**
  * Pure navigation, sheet, title, pane, and overlay state math extracted from Index.ets (#23046).
  *
@@ -277,6 +279,11 @@ export function isAdminSettingsPage(page: string): boolean {
 }
 
 export function resolveSettingsLabelKey(page: string): string {
+  const v2Category = parseSettingsV2CategoryPage(page);
+  if (v2Category) {
+    return settingsV2CategoryMeta(v2Category)?.titleKey || page;
+  }
+  if (page === 'settings_v2') return 'settings';
   if (page === 'navigation_order') return 'navigation_order_title';
   if (page === 'appearance') return 'phone_settings_display';
   if (page === 'phone_meeting_options') return 'meetings';
@@ -312,6 +319,8 @@ export function resolveStaticDestinationTitleKey(
   assistantItemKind: string
 ): string | null {
   if (name === 'computer') return 'computer_screen_open';
+  if (name === 'overview') return 'overview';
+  if (name === 'resources_hub') return 'resources';
   if (name === 'resources' && param === 'health' && !isWide) return 'phone_drawer_health';
   if (name === 'machine_settings') return 'phone_machine_detail';
   if (name === 'settings' && settingsKind === 'machines') return 'phone_machines';

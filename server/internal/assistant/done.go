@@ -7,12 +7,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -905,6 +908,10 @@ type taskDoneCheck struct {
 	// reasonKey: the i18n key of the hub's own reason, when it decided without the model (the todo's check says it in
 	// the user's language, task_check.go); "" for the judge's.
 	reasonKey string
+	// sentinelTurn: the final reply was the runtime's whole-reply "No response requested." stand-in (#18675). This is
+	// a deterministic, model-free classification used by the bounded sentinel-recovery planner; it is deliberately not
+	// part of the persisted TodoCheck wire verdict (the check stays not_done with the interrupted reason).
+	sentinelTurn bool
 	// A supervisor can look up candidates for these panes when it receives the notice.
 	unlinked []unlinkedPane
 }
@@ -1154,7 +1161,11 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		return c, nil
 	}
 	replies, sideTurnBlocked, unlinked := s.taskReplies(ctx, t)
-	if c, ok := taskDoneWithoutModel(replies, sideTurnBlocked); ok {
+	// The sentinel short-circuit is gated by the #18675 recovery switch: when it is off the sentinel reply goes
+	// through the model judge and the historical unsure→sigUnjudged path, exactly as documented. When every
+	// acceptance criterion already has evidence the sentinel stands down to the judge so a finished task completes.
+	criteriaMet := t.Supervision != nil && allCriteriaEvidenced(t.Supervision.Criteria)
+	if c, ok := taskDoneWithoutModel(replies, sideTurnBlocked, s.sentinelRecoveryEnabled(ctx), criteriaMet); ok {
 		if c.reasonKey == checkReasonNoReply && len(unlinked) > 0 {
 			c.reasonKey = checkReasonAgyUnlinked
 			c.Reason = i18n.T(s.lang(ctx), c.reasonKey)
@@ -1217,7 +1228,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		// Spot-checking on: the judge records each criterion as delivery evidence; it never accepts or closes the task.
 		in.Checks = len(in.Criteria) > 0 && s.reviewSamplePercent(ctx) < 100
 	}
-	return judgeTaskDoneWith(ctx, s.purposeModel("inbox.judge"), in)
+	return judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
 }
 
 // jsonModel is the one call each single-call judge makes (done, delegation, triage): a system and a user text in, a
@@ -1245,9 +1256,23 @@ type taskDoneInput struct {
 	RuntimeMergedPR bool
 }
 
+// allCriteriaEvidenced reports whether every acceptance criterion already has evidence (state "met"). An empty
+// criterion set is not "all met": tasks without explicit criteria keep the historical sentinel recovery behavior.
+// This mirrors placeholderEligibleTodo's stand-down guard so a sentinel placeholder on a fully-evidenced turn falls
+// through to the done judge instead of forcing another recovery episode (#19627 ARK R4 P2).
+func allCriteriaEvidenced(criteria []db.TodoCriterion) bool {
+	if len(criteria) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(criteria, func(c db.TodoCriterion) bool { return c.State != "met" })
+}
+
 // taskDoneWithoutModel is the verdict given before any model is asked: a reply from a side conversation with no
 // evidence for this task, no reply at all, or a turn the model service cut off. ok false: the model decides.
-func taskDoneWithoutModel(replies []taskDoneReply, sideTurnBlocked bool) (c taskDoneCheck, ok bool) {
+// sentinelEnabled gates the #18675 whole-reply "No response requested." classification; when false that reply is
+// left to the model so the operator off-switch restores the legacy judgment path. criteriaMet (all done_when
+// criteria already evidenced) makes the sentinel stand down so the judge can complete the task.
+func taskDoneWithoutModel(replies []taskDoneReply, sideTurnBlocked, sentinelEnabled, criteriaMet bool) (c taskDoneCheck, ok bool) {
 	c = taskDoneCheck{Replies: len(replies), Signals: doneSignals(replies)}
 	if sideTurnBlocked {
 		c.Verdict, c.Reason, c.reasonKey = verdictNotDone, verdictWords[verdictNotDone], checkReasonSideTurn
@@ -1258,10 +1283,22 @@ func taskDoneWithoutModel(replies []taskDoneReply, sideTurnBlocked bool) (c task
 		return c, true
 	}
 	for _, r := range replies {
-		if cutOff(r.Text) { // its turn was cut off by the model service: not finished, whatever came before (#1516)
+		if schedule.CutOff(r.Text) { // its turn was cut off by the model service: not finished, whatever came before (#1516)
 			c.Verdict, c.Reason, c.reasonKey = verdictNotDone, interruptedSummary, checkReasonInterrupted
 			return c, true
 		}
+	}
+	// #18675: a supervised turn that ends on the runtime's whole-reply "No response requested." sentinel (often after
+	// an interrupted tool call or an OOM cascade) is a known abnormal non-completion, not an ambiguous unsure verdict.
+	// Classify it deterministically so the bounded sentinel-recovery planner can resume the task; the persisted check
+	// stays not_done with the interrupted reason and no new wire verdict is introduced. A phrase embedded in a real
+	// answer is not a whole-reply placeholder and falls through to the judge. When every acceptance criterion already
+	// has evidence the work is complete and only the runtime emitted the placeholder as its final reply, stand down
+	// and let the done judge decide (parity with placeholderEligibleTodo's all-met guard, #19627 ARK R4 P2).
+	if sentinelEnabled && !criteriaMet && len(replies) > 0 && transcript.ReplyPlaceholder(replies[len(replies)-1].Text) {
+		c.Verdict, c.Reason, c.reasonKey = verdictNotDone, interruptedSummary, checkReasonInterrupted
+		c.sentinelTurn = true
+		return c, true
 	}
 	return c, false
 }
@@ -1460,7 +1497,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if ai.IsNotConfigured(err) && c.Verdict != verdictNeedsUser {
 		// A missing provider is not a transient judge failure: keep the same localized explanation the settings row shows.
 		// A deterministic owner-only action remains actionable without a judge and must reach the visible wait (#5732).
-		c = taskDoneCheck{Verdict: verdictWaiting, Reason: mc(s.lang(ctx), s.noAPIStatus(ctx))}
+		c = taskDoneCheck{Verdict: verdictWaiting, Reason: models.Mc(s.lang(ctx), s.models().NoAPIStatus(ctx))}
 	}
 	if err == nil || ai.IsNotConfigured(err) {
 		s.keepTaskCheck(ctx, t, work, c) // why it is (not) done, on the todo (task_check.go)
@@ -1489,7 +1526,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			}
 			reason := c.Reason
 			if reason == "" {
-				reason = mc(s.lang(ctx), doneReasonFallback)
+				reason = models.Mc(s.lang(ctx), doneReasonFallback)
 			}
 			if !worked {
 				work = t.CreatedAt

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -541,6 +542,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// Display-copy and exact-proposal identity are manager-owned. A runtime
 	// cannot redirect its waiter, forge an owner-action proposal or waive expiry.
 	ix.MirrorOf, ix.MirrorMain = "", false
+	ix.TodoID = ""
 	ix.Delegating, ix.Delegate, ix.PushLevel = false, nil, ""
 	ix.ApprovalBatchID, ix.ApprovalItemID = "", ""
 	ix.OwnerProposal, ix.NoExpiry = false, false
@@ -776,6 +778,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	if !ownerActionProposal(ix) {
 		ix.NoExpiry = false
 	}
+	ix = s.bindInteractionTodo(ctx, ix)
 	freshLogical, err := s.logicalPublishInteraction(ctx, ix)
 	if err != nil {
 		return proto.Resolution{}, err
@@ -1222,27 +1225,16 @@ func (s *Service) checkRecordedInteractionOccurrence(ctx context.Context, ix pro
 }
 
 func (s *Service) recordedInteractionOccurrence(ctx context.Context, ix proto.Interaction) (*db.InteractionRecord, error) {
-	if !ix.Detachable && ix.CreatedAt.IsZero() {
-		return nil, nil
-	}
-	st, ok := s.store().(interactionRecorder)
+	recorder, ok := s.store().(interactionRecorder)
 	if !ok {
 		return nil, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, historyTimeout)
-	defer cancel()
-	rec, err := st.InteractionRecord(readCtx, ix.ID)
-	if err != nil {
-		return nil, err
-	}
-	if rec != nil && !sameApprovalOccurrence(ix, rec.Interaction) {
-		return nil, fmt.Errorf("%w: %s", errInteractionIDReused, ix.ID)
-	}
-	return rec, nil
+	return askround.RecordedInteraction(ctx, recorder, ix, historyTimeout)
 }
 
-// restoreStandaloneHandoff copies only the display metadata written together by the explicit handoff.
+// restoreStandaloneHandoff copies the manager-owned binding and display metadata written for this occurrence.
 func (p *pending) restoreStandaloneHandoff(stored proto.Interaction) {
+	p.ix.TodoID = stored.TodoID
 	if stored.Delegate != nil && stored.PushLevel != "" {
 		p.handedToOwner = true
 		p.ix.Delegating, p.ix.Delegate, p.ix.PushLevel = false, stored.Delegate, stored.PushLevel
@@ -1368,7 +1360,7 @@ func (s *Service) recordEndOccurrenceStrictBy(ix proto.Interaction, status, by s
 	return nil
 }
 
-var errInteractionIDReused = errors.New("interaction id belongs to a different occurrence")
+var errInteractionIDReused = askround.ErrInteractionIDReused
 
 // endedByOf is who or what ended a card, as far as its history's status and the answer kept on it tell: someone who
 // answered for the user (AnsweredBy), a kept "Always allow", its time running out, its asker going away, or a newer
@@ -1651,12 +1643,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		return fmt.Errorf("interaction %s is %w", id, errNotPending)
 	}
 	handoff := p != nil && p.ix.ToolName == proto.SecretHandoffTool
-	if handoff && !proto.SecretHandoffDeclines(r) && (approver == nil || approver.DeviceID == "" || authorization != nil) {
+	if handoff && !proto.SecretHandoffDeclines(r) && (!approver.AllowsHandoff() || authorization != nil) {
 		s.fleet.mu.Unlock()
 		return errHandoffElsewhere // a channel, the assistant, a remembered answer, an older hub: a no only
 	}
 	if p != nil && proto.SecretRunEnvInteraction(p.ix) && !proto.SecretHandoffDeclines(r) &&
-		(approver == nil || approver.DeviceID == "" || authorization != nil) {
+		(!approver.AllowsSecretRunEnv() || authorization != nil) {
 		s.fleet.mu.Unlock()
 		return errSecretRunEnv // an older specialized client would show no env warning before its Run
 	}
@@ -2752,7 +2744,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
 	s.invalidateDevicesList()
-	s.invalidateLauncherListCache(machine)
+	s.models().InvalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {
 		return

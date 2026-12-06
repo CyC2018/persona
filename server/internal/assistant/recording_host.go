@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -89,16 +90,16 @@ func (t *turnTracker) endedAt(key string) (time.Time, bool) {
 func (s *Service) eveningClock() (int, int) {
 	ctx, cancel := context.WithTimeout(s.runCtx(), 5*time.Second)
 	defer cancel()
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return -1, -1
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
 		if t.ID != "evening" {
 			continue
 		}
-		if m := hhmm.FindStringSubmatch(t.Time); m != nil {
+		if m := schedule.Hhmm.FindStringSubmatch(t.Time); m != nil {
 			hh, _ := strconv.Atoi(m[1])
 			mm, _ := strconv.Atoi(m[2])
 			return hh, mm
@@ -238,13 +239,13 @@ func (h recordingHost) Model(purpose string) kb.Model {
 	if purpose == purposeMeetingAnswer && h.s.meetingModel != nil {
 		return h.s.meetingModel
 	}
-	return h.s.purposeModel(purpose)
+	return h.s.models().PurposeModel(purpose)
 }
 func (h recordingHost) ModelUnavailable(err error) bool {
 	return ai.IsNotConfigured(err) || ai.IsPaused(err)
 }
 func (h recordingHost) ApplyModel(ctx context.Context, purpose string, params map[string]any) error {
-	return h.s.applyModel(ctx, purpose, params)
+	return h.s.models().ApplyModel(ctx, purpose, params)
 }
 
 func (h recordingHost) Call(ctx context.Context, device, method string, params, out any) error {

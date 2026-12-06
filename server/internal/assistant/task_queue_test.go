@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -966,17 +967,17 @@ func TestAdmissionQueueTierGroupRespectsResolvedLauncher(t *testing.T) {
 	busyHealthy(d)
 
 	// Active profile maps tier "capped" to launcher "work", while default launcher "claude" is NOT in any group.
-	if err := st.PutSetting(ctx, modelProfilesKey, modelProfiles{
+	if err := st.PutSetting(ctx, models.ModelProfilesKey, models.ModelProfiles{
 		Revision: 1,
-		Profiles: []ModelProfile{{
+		Profiles: []models.ModelProfile{{
 			ID:    "perf",
 			Name:  "Performance",
-			Tiers: map[string]ModelTier{"capped": {Launcher: "work"}},
+			Tiers: map[string]models.ModelTier{"capped": {Launcher: "work"}},
 		}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "perf"}); err != nil {
+	if err := st.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "perf"}); err != nil {
 		t.Fatal(err)
 	}
 	one := testPool
@@ -1376,7 +1377,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 						NextAt:   now.Add(-time.Second),
 						Claimed:  true,
 						Gateway: &taskGatewayWait{
-							Pool:     GatewayQuotaPool{Source: "gw1", Provider: "claude"},
+							Pool:     models.GatewayQuotaPool{Source: "gw1", Provider: "claude"},
 							Launcher: "work",
 							Since:    now.Add(-time.Minute),
 							Deadline: now.Add(time.Hour),
@@ -1698,4 +1699,42 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 			t.Fatalf("unconfirmed handoff launch must stay Claimed=true: %+v", q)
 		}
 	})
+}
+
+func TestAgentStartAdmissionRefusalCreatesNoTodoOrFeedCard(t *testing.T) {
+	ctx := context.Background()
+	s, f, d := admissionHubWithStore(t, newAdmissionQueueTestStore())
+	busyOverloaded(d)
+	f.setSessions("busy")
+	args, _ := json.Marshal(map[string]any{"machine": "busy", "cwd": "/code/app", "prompt": "Check the failing unit test."})
+	res := s.Tool(ctx, ToolCall{Name: "agent_start", Arguments: args, MachineID: "server", SessionID: "conv1"})
+	if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "no agent was started") {
+		t.Fatalf("expected pre-admission refusal error, got %+v", res)
+	}
+	if todoCount(s) != 0 || len(startsOf(f)) != 0 {
+		t.Fatalf("pre-admission refusal created %d to-do(s) and %d start(s), want 0", todoCount(s), len(startsOf(f)))
+	}
+	if items, err := s.rawFeed(ctx, "conv1", time.Time{}); err == nil && len(items) != 0 {
+		t.Fatalf("pre-admission refusal wrote feed items: %+v", items)
+	}
+}
+
+func TestAgentStartQueueRunFailureClosesPreparedTodo(t *testing.T) {
+	ctx := context.Background()
+	st := &failingTodoRunStore{admissionQueueTestStore: newAdmissionQueueTestStore()}
+	s, f, d := admissionHubWithStore(t, st)
+	busyHealthy(d)
+	f.setSessions("busy")
+	st.failQueueOnce.Store(true)
+	args, _ := json.Marshal(map[string]any{"machine": "busy", "cwd": "/code/app", "prompt": "Check the failing unit test."})
+	res := s.Tool(ctx, ToolCall{Name: "agent_start", Arguments: args, MachineID: "server", SessionID: "conv1"})
+	if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "the task could not be queued") {
+		t.Fatalf("expected queueTodoRun error, got %+v", res)
+	}
+	if len(startsOf(f)) != 0 || todoCount(s) != 1 {
+		t.Fatalf("got %d starts and %d to-dos, want 0 and 1", len(startsOf(f)), todoCount(s))
+	}
+	if td := onlyTodo(s); td.DoneAt == nil || td.StartError == "" {
+		t.Fatalf("queueTodoRun failure left an orphaned open to-do: %+v", td)
+	}
 }

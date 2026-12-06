@@ -30,6 +30,7 @@ import persona.spacepro.remote.HubTlsPin
 import persona.core.contracts.api.UsageDay
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
+import persona.core.hub.PairedHub
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import persona.core.contracts.JsonCodec
@@ -58,6 +59,19 @@ import java.security.MessageDigest
 import java.util.Base64
 
 class SpaceProCoreLogicTest {
+    @Test fun nativePairingCarriesSavedRoutesForwardOnlyForTheSameHub() {
+        val primary = "https://hub.example.com"
+        val lan = "http://studio.local:18660"
+        val manual = "https://manual.example.com/persona"
+        val paired = PairedHub("test-hub", "fixture", null, lan, null, listOf(primary, "$lan/"))
+        val saved = SecureHubStore.StoredHub("test-hub", "https://HUB.example.com:443/", "old-fixture", null, null,
+            candidates = listOf(manual))
+        assertEquals(listOf(lan, primary, manual), SpatialAppController.pairedHubUrls(paired, saved, loopback = false))
+        assertEquals(listOf(lan, primary),
+            SpatialAppController.pairedHubUrls(paired, saved.copy(hubId = "other-hub"), loopback = false))
+        assertFalse(HubScreenPage.isAllowedHubUrl(lan))
+    }
+
     @Test
     fun localeResolverMatchesFirstPreferredLanguageOnly() {
         assertEquals("zh-Hans", SpatialLocale.resolveSystemTag("zh-TW"))
@@ -82,19 +96,20 @@ class SpaceProCoreLogicTest {
         assertNotNull(parsedLanTls)
         assertEquals("https://$lanHost:18661", parsedLanTls!!.url)
         assertEquals(18661, parsedLanTls.tlsPort)
-        assertTrue(parsedLanTls.alternates.isEmpty())
+        assertEquals(listOf("http://$lanHost:18660"), parsedLanTls.alternates)
         assertTrue(parsedLanTls.systemOrigins.isEmpty())
 
         // Reverse-proxied HTTPS hostname + fp + tls port records systemOrigins for public-CA trust.
         val proxyQr = "persona://pair?url=https%3A%2F%2Fhub.example.com&token=tok_demo_123&hub=hub1&fp=$validPin&tls=18661&alt=http%3A%2F%2F$lanAltHost%3A18660"
-        val parsed = PairingInputParser.parse(proxyQr)
+        val parsed = PairingInputParser.parse(proxyQr +
+            "&alt=http%3A%2F%2Fstudio.local%3A18660&alt=http%3A%2F%2Fpublic.example.com%3A18660" +
+            "&alt=http%3A%2F%2F127.0.0.1%3A18660")
         assertNotNull(parsed)
         assertEquals("https://hub.example.com:18661", parsed!!.url)
         assertEquals("tok_demo_123", parsed.token)
         assertEquals("hub1", parsed.hubId)
         assertEquals(validPin, parsed.fingerprint)
-        assertTrue("https://hub.example.com" in parsed.alternates)
-        assertFalse("http://$lanAltHost:18660" in parsed.alternates)
+        assertEquals(listOf("https://hub.example.com", "http://$lanAltHost:18660", "http://studio.local:18660"), parsed.alternates)
         assertEquals(setOf("hub.example.com:443"), parsed.systemOrigins)
 
         assertNull(PairingInputParser.parse("http://$lanHost:18660", "manual-tok"))
@@ -463,7 +478,7 @@ class SpaceProCoreLogicTest {
         val merged = SpatialAppController.mergeSessionItems(wsNewer, httpOlder)
         assertEquals(listOf("i1", "i2", "i3"), merged.map { it.id })
 
-        // Restored sessions keep usable candidates even if an old pairing stored a cleartext LAN address.
+        // Restored sessions keep usable LAN routes for the native connection.
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
         val octalTen = listOf("010", "0", "0", "1").joinToString(".")
         val filtered = SpatialAppController.filterAllowedHubUrls(
@@ -476,7 +491,7 @@ class SpaceProCoreLogicTest {
                 "http://localhost:18660",
             ),
         )
-        assertEquals(listOf("https://hub.example.com:18661", "http://localhost:18660"), filtered)
+        assertEquals(listOf("https://hub.example.com:18661", "http://$lanHost:18660", "http://localhost:18660"), filtered)
     }
 
     @Test
@@ -533,7 +548,7 @@ class SpaceProCoreLogicTest {
         assertEquals("https://127.0.0.1:18662", parsedRewritten.url)
         assertTrue("http://127.0.0.1:18660" in parsedRewritten.alternates)
         assertTrue("https://$lanHost:18662" in parsedRewritten.alternates)
-        assertFalse("http://$lanHost:18660" in parsedRewritten.alternates)
+        assertTrue("http://$lanHost:18660" in parsedRewritten.alternates)
         assertNull(PairingInputParser.rewriteToLoopback("https://example.com/not-a-pair-uri"))
 
         // OPAQUE HTTPS hub address validation rejects cleartext HTTP, octal IPv4, and query/userinfo injection.
@@ -755,6 +770,111 @@ class SpaceProCoreLogicTest {
             "core_err_api_rate_limited",
             SpatialAppController.formatUserFacingError(
                 CoreTextException(CoreText.of(CoreText.Key.ApiRateLimited)),
+                "zh-Hans",
+            ),
+        )
+
+        // Non-5xx server-worded refusal codes pass through localized messages across all locales; 5xx/blank fall back.
+        for ((code, message) in listOf(
+            "busy" to "目标对话正忙，请稍后重试。",
+            "conversation_busy" to "对话正在处理中，请稍后再试。",
+            "compacting" to "会話の圧縮中です。しばらくしてから再試行してください。",
+            "handoff_target_unavailable" to "目标会话已不可用，未转交。",
+        )) {
+            assertEquals(
+                message,
+                SpatialAppController.formatUserFacingError(
+                    HubFailure(HubError.Server, message, status = 409, code = code, delivered = "none"),
+                    "zh-Hans",
+                ),
+            )
+            assertEquals(
+                "hub_err_server",
+                SpatialAppController.formatUserFacingError(
+                    HubFailure(HubError.Server, "raw 5xx diagnostic", status = 502, code = code, delivered = "none"),
+                    "zh-Hans",
+                ),
+            )
+            assertEquals(
+                "hub_err_server",
+                SpatialAppController.formatUserFacingError(
+                    HubFailure(HubError.Server, "   ", status = 409, code = code, delivered = "none"),
+                    "zh-Hans",
+                ),
+            )
+            assertEquals(
+                "Studio is busy",
+                SpatialAppController.formatUserFacingError(
+                    HubFailure(HubError.Server, message, status = 409, code = code, delivered = "none", userMessage = "Studio is busy"),
+                    "zh-Hans",
+                ),
+            )
+        }
+
+        // Dedicated node/delivery codes map cleanly without leaking raw 5xx diagnostics.
+        assertEquals(
+            "hub_err_computer_offline",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "rpc: closed", status = 503, code = "node_unreachable", delivered = "none"),
+                "zh-Hans",
+            ),
+        )
+        assertEquals(
+            "hub_err_computer_reconnecting",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "reconnecting", status = 503, code = "node_reconnecting", delivered = "none"),
+                "zh-Hans",
+            ),
+        )
+        assertEquals(
+            "hub_err_unknown",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "rpc: timeout", status = 502, code = "assistant_in_doubt", delivered = "unknown"),
+                "en",
+            ),
+        )
+        // assistant_in_doubt with omitted delivered still maps to hub_err_unknown.
+        assertEquals(
+            "hub_err_unknown",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "rpc: uncertain", status = 502, code = "assistant_in_doubt", delivered = null),
+                "en",
+            ),
+        )
+        // 409 busy with delivered == "unknown" prioritizes delivery uncertainty over server message.
+        assertEquals(
+            "hub_err_unknown",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "Conversation is busy", status = 409, code = "busy", delivered = "unknown"),
+                "en",
+            ),
+        )
+        // English locale must NEVER leak 5xx internal or 5xx busy raw diagnostics.
+        assertEquals(
+            "hub_err_server",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "Database pool exhausted", status = 500, code = "internal", delivered = "none"),
+                "en",
+            ),
+        )
+        assertEquals(
+            "hub_err_server",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "Upstream worker crashed", status = 502, code = "internal", delivered = "none"),
+                "en",
+            ),
+        )
+        assertEquals(
+            "hub_err_server",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.Server, "Node busy diagnostic", status = 502, code = "busy", delivered = "none"),
+                "en",
+            ),
+        )
+        assertEquals(
+            "hub_err_pairing_expired",
+            SpatialAppController.formatUserFacingError(
+                HubFailure(HubError.PairingExpired, "expired", status = 401, code = "pairing_expired", delivered = "unknown"),
                 "zh-Hans",
             ),
         )

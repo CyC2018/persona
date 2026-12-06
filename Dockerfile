@@ -19,7 +19,14 @@ ENV GOFLAGS=${GOFLAGS} \
     GOMAXPROCS=${GOMAXPROCS} \
     GOMEMLIMIT=${GOMEMLIMIT}
 
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web
+FROM --platform=$BUILDPLATFORM node:24-alpine AS web
+# The web toolchain must match web/.nvmrc (Node 24; the cli-web-release build
+# runs v24.22.x). Node 22's heap/GC behavior OOMs the December web bundle even
+# with NODE_OPTIONS=--max-old-space-size=4096: the v0.10.1 tag smoke run
+# 47635689352 and an exact-tag local reproduction both died at the ~4 GB heap
+# ceiling (exit 134, Mark-Compact 4033/4130 MB). An A/B with only this base
+# changed to node:24-alpine completes all three web builds (4646 modules,
+# vite built in 2m13s) with the same heap arg (#24258).
 # The browser's OPAQUE implementation is built from the same Go sources as the hub.
 COPY --from=go-toolchain /usr/local/go/ /usr/local/go/
 ENV PATH="/usr/local/go/bin:${PATH}"
@@ -40,6 +47,8 @@ RUN if grep -E '"resolved": "' package-lock.json | grep -v '"file:vendor/' | gre
     fi \
  && npm ci --no-audit --no-fund
 COPY web/ ./
+# The Web build packages its matching extension for Settings.
+COPY browser-extension/ /src/browser-extension/
 COPY server/go.mod server/go.sum /src/server/
 COPY sdk/go/ /src/sdk/go/
 COPY server/internal/passwordpake/ /src/server/internal/passwordpake/

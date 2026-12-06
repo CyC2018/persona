@@ -40,6 +40,9 @@ import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
 import { LabsSettingsPage } from './LabsSettingsPage';
 import { AssistantWatchesPage } from './AssistantWatchesPage';
 import { IntegrationsV2Page } from './IntegrationsV2Page';
+import { SettingsV2View } from './SettingsV2View';
+import { isSettingsV2CategoryPage, parseSettingsV2CategoryPage } from '../core/SettingsV2Registry';
+import { settingsV2StateStore, SettingsV2StateStore } from '../models/SettingsV2State';
 import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
 import { INTEGRATIONS_MANAGER_HEADER, parseSettingsMovedConflict } from '../core/IntegrationsV2';
 import { extractCodeIntelContributionsFromExtension } from '../core/CodeIntelligence';
@@ -105,7 +108,21 @@ import {
 } from '../core/MailFeishuSettings';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { i18n } from '@kit.LocalizationKit';
 import type { PushKitDiagnosticsSnapshot } from '../core/PushKitDiagnostics';
+import type { ExtensionClientSupportPresentation, HarmonyExtensionScheduleItem } from '../models/ExtensionUI';
+import {
+  DEFAULT_HARMONY_EXTENSION_PLATFORM,
+  formatExtensionScheduleHint,
+  parseExtensionSchedules,
+  presentExtensionClientSupport,
+  readExtensionClientsField
+} from '../models/ExtensionUI';
+import {
+  buildApprovalPlainExplainPayload,
+  parseApprovalPlainExplainConfig,
+  verifyApprovalPlainExplainResponse
+} from '../core/ApprovalExplanation';
 
 @ComponentV2
 export struct SettingsPage {
@@ -138,6 +155,8 @@ export struct SettingsPage {
   @Event onNewSession: (row: ResourceRow) => void = () => {};
   @Event onComputer: (row: ResourceRow) => void = () => {};
   @Event onChat: (row: ResourceRow) => void = () => {};
+  @Event onStartFirstChat: () => void = () => {};
+  @Local private settingsV2Store: SettingsV2StateStore = settingsV2StateStore;
   @Local management: ManagementModel = new ManagementModel();
   @Local extensionConfigFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local extensionSecretFieldsBindings: BoundRow<ManagementInput>[] = [];
@@ -206,6 +225,11 @@ export struct SettingsPage {
   @Local private postPairingNetworkOpen: boolean = false;
   @Local private meetingTapesOpen: boolean = false;
   @Local private pushKitInspectBusy: boolean = false;
+  @Local private approvalPlainExplain: boolean | undefined = undefined;
+  @Local private approvalExplainSaving: boolean = false;
+  private approvalExplainManager: string = '';
+  private approvalExplainSeq: number = 0;
+  private approvalExplainWriteSeq: number = 0;
   private extensionTrustSeq: number = 0;
   private mailSettingsSeq: number = 0;
   private feishuSettingsSeq: number = 0;
@@ -248,7 +272,7 @@ export struct SettingsPage {
     return index < 0 ? 0 : index;
   }
 
-  aboutToAppear(): void { this.mounted = true; this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.syncInputRows(); this.loadSettingsPage(); this.loadLook(); }
+  aboutToAppear(): void { this.mounted = true; this.appearanceRevision++; this.settingsV2Store.sync(this.model); this.syncCatalogRows(); this.syncManagementRows(); this.syncInputRows(); this.loadSettingsPage(); this.loadLook(); }
   private async loadLook(): Promise<void> {
     if (!this.mounted || !this.active || this.page !== 'appearance') return;
     const owner = this.model, scope = owner.scope(), generation = owner.connectionGeneration(), pairing = owner.pairingRevision();
@@ -265,7 +289,8 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
-    if (this.page === 'integrations' || this.page === 'assistant_watches') return;
+    if (this.page === 'integrations' || this.page === 'assistant_watches' || this.page === 'settings_v2' ||
+      isSettingsV2CategoryPage(this.page) || (this.page === '' && this.settingsV2Store.isEnabled(this.model))) return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -281,6 +306,9 @@ export struct SettingsPage {
       return;
     }
     await this.management.load(this.basePage(), owner, page==='model_purpose' ? target.id : ''); if (!current()) return;
+    if (page === 'models' || page === 'privacy') {
+      void this.loadApprovalPlainExplain(owner);
+    }
     if (page === 'extension_detail') {
       await this.management.openExtension(owner, row);
       if (current()) {
@@ -312,12 +340,13 @@ export struct SettingsPage {
     row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
-  aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
+  aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
   @Monitor('management.extensionDetailMissing') extensionRemoved(): void { if (this.mounted && this.active && this.page === 'extension_detail' && this.management.extensionDetailMissing) this.onBack(); }
   @Monitor('active') machineVisibilityChanged(): void { this.appearanceRevision++; if (!this.active) { this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); } else if (this.mounted) { this.loadSettingsPage(); this.loadLook(); this.syncConnectorStartPoll(); } }
-  @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
-  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
-  @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions', 'session_speed'].includes(this.page)) this.loadSettingsPage(); this.syncConnectorStartPoll(); }
+  @Monitor('model.connected') settingsConnectionChanged(): void { if (this.mounted && this.active) { this.settingsV2Store.sync(this.model); if (this.model.connected) this.loadSettingsPage(); this.loadLook(); } this.syncConnectorStartPoll(); }
+  @Monitor('model.profile', 'model.forgottenEpoch', 'model.connected') scheduleOwnerChanged(): void { this.appearanceRevision++; this.settingsV2Store.sync(this.model); this.approvalPlainExplain = undefined; this.approvalExplainManager = ''; this.approvalExplainSeq++; this.approvalExplainWriteSeq++; this.syncCatalogRows(); this.syncManagementRows(); this.management.scheduleReceiptChat(this.model); this.loadLook(); this.syncConnectorStartPoll(); }
+  @Monitor('model.assistantSettingsRevision') settingsV2RevisionChanged(): void { this.settingsV2Store.sync(this.model); }
+  @Monitor('page') settingsPageChanged(): void { this.appearanceRevision++; if (this.mounted && this.active && ['session_model', 'session_effort', 'session_permissions', 'session_speed'].includes(this.page)) this.loadSettingsPage(); else if (this.mounted && this.active && ['models', 'privacy'].includes(this.page)) void this.loadApprovalPlainExplain(this.model); this.syncConnectorStartPoll(); }
   @Monitor('management.catalogRows') catalogRowsChanged(): void { this.syncCatalogRows(); }
 
   @Monitor('management.rows', 'management.scheduleRuns', 'management.channelDetail', 'management.selectedId', 'page', 'model.profile', 'machineOwner')
@@ -919,6 +948,7 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).padding(16)
       } }
+      this.safetyApprovalSection()
       ListItem() { PhoneSectionTitle({text:tr('phone_settings_advanced')}) }
       ListItem() {
         Button(tr('phone_model_provider_keys'),{buttonStyle:ButtonStyleMode.TEXTUAL})
@@ -1877,6 +1907,9 @@ export struct SettingsPage {
       List() {
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(Wire.object(this.management.preview, 'manifest'), 'name', this.management.catalogSelectedId),
           secondaryText: Wire.text(Wire.object(this.management.preview, 'manifest'), 'version') }) }) }
+        if (this.previewClientSupport().hasContent) ListItem() {
+          this.extensionClientSupportView(this.previewClientSupport(), 'extension.preview.clients', false)
+        }
         ForEach(Wire.rows(this.management.preview, 'permissions'), (permission: Record<string, Object>) => {
           ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(permission, 'title', Wire.text(permission, 'key')),
             secondaryText: Wire.text(permission, 'detail') }) }) }.id('permission.' + Wire.text(permission, 'key'))
@@ -1965,6 +1998,13 @@ export struct SettingsPage {
           Column() {
             ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
               secondaryText: Wire.text(binding.value.raw, 'problem', Wire.text(binding.value.raw, 'description', Wire.text(binding.value.raw, 'version'))) }) })
+            if (this.rowClientSupport(binding.value.raw).badgeText) {
+              this.extensionClientSupportView(
+                this.rowClientSupport(binding.value.raw),
+                'catalog.' + Wire.text(binding.value.raw, 'market') + '.' + binding.value.id + '.clients',
+                true
+              )
+            }
             Button({ type: ButtonType.Circle }) { if (IconActions.busy(Wire.bool(binding.value.raw, 'upgradable') ? 'upgrade' : 'preview')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(Wire.bool(binding.value.raw, 'upgradable') ? 'upgrade' : 'preview')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(Wire.bool(binding.value.raw, 'upgradable') ? 'upgrade' : 'preview', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(Wire.bool(binding.value.raw, 'upgradable') ? 'upgrade' : 'preview')).bindTips(tr(Wire.bool(binding.value.raw, 'upgradable') ? 'upgrade' : 'preview'))
               .enabled(Wire.bool(this.management.data, 'can_install') && !Wire.text(binding.value.raw, 'problem') && !this.management.saving)
               .onClick(() => this.previewCatalogRow(binding.value))
@@ -2064,6 +2104,9 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontFeature(Tokens.tabularNumerals)
           .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
+      }
+      if (this.detailClientSupport().hasContent) ListItem() {
+        this.extensionClientSupportView(this.detailClientSupport(), 'extension.detail.clients', false)
       }
       if (extractCodeIntelContributionsFromExtension(this.management.extensionDetail).length > 0) ListItem() {
         Row({ space: Tokens.spaceS }) {
@@ -2301,6 +2344,7 @@ export struct SettingsPage {
       }, (page: Record<string, Object>) => Wire.text(page, 'id'))
       if (Wire.text(this.management.extensionDetail, 'origin').startsWith('market:') && !Wire.bool(this.management.extensionDetail, 'read_only'))
         ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).onClick(() => this.confirmExtensionRemove()) }
+      this.extensionSchedulesSection()
       this.extensionTrustSection()
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -2310,6 +2354,269 @@ export struct SettingsPage {
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       }
     }.width('100%').height('100%')
+  }
+
+  private currentUiLocaleTag(): string {
+    if (this.model.language && this.model.language !== 'default') return this.model.language;
+    try {
+      return i18n.System.getSystemLanguage() || 'en';
+    } catch (_) {
+      return 'en';
+    }
+  }
+
+  private rowClientSupport(raw: Record<string, Object>): ExtensionClientSupportPresentation {
+    return presentExtensionClientSupport(
+      readExtensionClientsField(raw),
+      tr,
+      DEFAULT_HARMONY_EXTENSION_PLATFORM,
+      this.currentUiLocaleTag()
+    );
+  }
+
+  private previewClientSupport(): ExtensionClientSupportPresentation {
+    return this.rowClientSupport(this.management.preview);
+  }
+
+  private detailClientSupport(): ExtensionClientSupportPresentation {
+    return this.rowClientSupport(this.management.extensionDetail);
+  }
+
+  private detailSchedules(): HarmonyExtensionScheduleItem[] {
+    return parseExtensionSchedules(this.management.extensionDetail);
+  }
+
+  @Builder extensionClientSupportView(
+    support: ExtensionClientSupportPresentation,
+    idPrefix: string,
+    compact: boolean = false
+  ) {
+    Column({ space: Tokens.spaceXs }) {
+      if (support.badgeText) {
+        Text(support.badgeText)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+          .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 3, bottom: 3 })
+          .backgroundColor(Colors.control)
+          .borderRadius(Tokens.radiusCapsule)
+          .id(idPrefix + '.badge')
+      }
+      if (!compact && support.unsupportedNotice) {
+        Text(support.unsupportedNotice)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id(idPrefix + '.notice')
+      }
+    }
+    .width('100%')
+    .padding(compact ? { top: 2, bottom: 2 } : { left: Tokens.inset, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder extensionSchedulesSection() {
+    if (this.detailSchedules().length > 0) {
+      ListItem() {
+        Column({ space: Tokens.spaceXs }) {
+          PersonaSectionLabel({ text: tr('extension_schedules_title') })
+          Column() {
+            ForEach(this.detailSchedules(), (sched: HarmonyExtensionScheduleItem, idx: number) => {
+              Column() {
+                if (idx > 0) {
+                  Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+                }
+                Column({ space: Tokens.spaceXxs }) {
+                  Text(sched.title)
+                    .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('cardTitle'))
+                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.ink)
+                    .width('100%')
+                  if (formatExtensionScheduleHint(sched, tr, this.currentUiLocaleTag())) {
+                    Text(formatExtensionScheduleHint(sched, tr, this.currentUiLocaleTag()))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                      .fontColor(Colors.secondary)
+                      .width('100%')
+                  }
+                }
+                .width('100%')
+                .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+                .alignItems(HorizontalAlign.Start)
+                .id('extension.schedule.' + sched.id)
+              }
+            }, (sched: HarmonyExtensionScheduleItem) => sched.id)
+          }
+          .width('100%')
+          .clip(true)
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+          .shadow(PhoneStyle.cardElevation(this.env.dark))
+
+          Text(tr('extension_schedules_footer'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(Colors.secondary)
+            .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+            .width('100%')
+        }
+        .width('100%')
+        .padding(Tokens.inset)
+        .alignItems(HorizontalAlign.Start)
+        .id('extension.schedules.section')
+      }
+    }
+  }
+
+  private async loadApprovalPlainExplain(owner: ClientModel): Promise<void> {
+    if (!owner.connected || owner.demo) {
+      this.approvalPlainExplain = undefined;
+      this.approvalExplainManager = '';
+      return;
+    }
+    const seq = ++this.approvalExplainSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
+    const manager = (owner.profile.manager || owner.rosterDefaultId || '').trim();
+    const fresh = (): boolean =>
+      this.mounted && this.active && this.page === page && this.model === owner &&
+      owner.owns(gen, scope) && seq === this.approvalExplainSeq;
+    try {
+      const data = await owner.repo().call(
+        '/api/v1/assistant',
+        'GET',
+        {},
+        '',
+        fresh,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
+      );
+      if (!fresh()) return;
+      const serverMgr = typeof data['manager'] === 'string' ? (data['manager'] as string).trim() : '';
+      const effectiveMgr = manager || serverMgr;
+      this.approvalExplainManager = effectiveMgr;
+      this.approvalPlainExplain = parseApprovalPlainExplainConfig(data, effectiveMgr);
+    } catch (_) {
+      if (fresh()) {
+        this.approvalPlainExplain = undefined;
+        this.approvalExplainManager = '';
+      }
+    }
+  }
+
+  private async saveApprovalPlainExplain(nextValue: boolean): Promise<void> {
+    const owner = this.model;
+    const previous = this.approvalPlainExplain;
+    if (this.approvalExplainSaving || previous === undefined || nextValue === previous) {
+      return;
+    }
+    if (!owner.connected || owner.demo || owner.viewerRole === 'answer_only' || owner.viewerRole === 'read_only') return;
+    const seq = ++this.approvalExplainWriteSeq;
+    const gen = owner.connectionGeneration(), scope = owner.scope();
+    const manager = (this.approvalExplainManager || owner.profile.manager || owner.rosterDefaultId || 'assistant').trim();
+    const headers: Record<string, string> = { 'X-Persona-Manager': manager };
+    const admit = (): boolean =>
+      this.mounted && seq === this.approvalExplainWriteSeq && this.model === owner && owner.owns(gen, scope);
+    this.approvalExplainSaving = true;
+    this.approvalPlainExplain = nextValue;
+    try {
+      const result = await owner.repo().call(
+        '/api/v1/assistant',
+        'PUT',
+        buildApprovalPlainExplainPayload(nextValue),
+        '',
+        admit,
+        false,
+        undefined,
+        false,
+        undefined,
+        headers
+      );
+      if (!admit()) return;
+      if (!verifyApprovalPlainExplainResponse(result, manager, nextValue)) {
+        throw new Error('request_updated');
+      }
+      this.approvalPlainExplain = nextValue;
+      Haptics.success();
+    } catch (error) {
+      if (admit()) {
+        this.approvalPlainExplain = previous;
+        Haptics.error();
+        const message = error instanceof HttpFailure && error.userMessage
+          ? error.userMessage
+          : trError((error as Error).message || 'failed');
+        toastCenter.error(message);
+      }
+    } finally {
+      if (this.mounted && seq === this.approvalExplainWriteSeq) {
+        this.approvalExplainSaving = false;
+      }
+    }
+  }
+
+  @Builder safetyApprovalSection() {
+    if (this.approvalPlainExplain !== undefined) {
+      ListItem() {
+        Column({ space: Tokens.spaceXs }) {
+          PhoneSectionTitle({ text: tr('approval_safety_section_title') })
+          Row({ space: Tokens.spaceM }) {
+            Column({ space: Tokens.spaceXxs }) {
+              Text(tr('approval_explain_setting_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+                .width('100%')
+              Text(tr('approval_explain_setting_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Toggle({ type: ToggleType.Switch, isOn: this.approvalPlainExplain === true })
+              .selectedColor(Colors.positive)
+              .enabled(!this.approvalExplainSaving && this.model.connected && !this.model.demo &&
+                this.model.viewerRole !== 'answer_only' && this.model.viewerRole !== 'read_only')
+              .accessibilityText(tr('approval_explain_setting_title'))
+              .onChange((val: boolean) => {
+                if (this.approvalPlainExplain === undefined || val === this.approvalPlainExplain) return;
+                Haptics.selection();
+                void this.saveApprovalPlainExplain(val);
+              })
+              .id('settings.safety.approval_plain_explain')
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.controlTouch })
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+          .shadow(PhoneStyle.cardElevation(this.env.dark))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .id('settings.safety.section')
+      }
+    }
   }
 
   private extensionTrustHeaders(owner: ClientModel): Record<string, string> | undefined {
@@ -3322,11 +3629,16 @@ export struct SettingsPage {
             Row() {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: Tokens.gap }) {
-                  ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
-                    secondaryText: [
-                      Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))),
-                      page === 'extensions' && extractCodeIntelContributionsFromExtension(binding.value.raw).length > 0 ? tr('code_intel_badge') : ''
-                    ].filter((v: string) => !!v).join(' · ') }) }).layoutWeight(1)
+                  Column({ space: 2 }) {
+                    ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
+                      secondaryText: [
+                        Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))),
+                        page === 'extensions' && extractCodeIntelContributionsFromExtension(binding.value.raw).length > 0 ? tr('code_intel_badge') : ''
+                      ].filter((v: string) => !!v).join(' · ') }) })
+                    if (page === 'extensions' && this.rowClientSupport(binding.value.raw).hasContent) {
+                      this.extensionClientSupportView(this.rowClientSupport(binding.value.raw), 'extensions.item.' + binding.value.id, true)
+                    }
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                   SymbolGlyph(Symbols.expand).fontSize(Tokens.symbolFont).fontColor([Colors.secondary])
                 }.width('100%').constraintSize({ minHeight: Tokens.touch })
               }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).layoutWeight(1)
@@ -4029,6 +4341,7 @@ export struct SettingsPage {
           if (this.model.pendingCleanupCount > 0) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry_cleanup')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry_cleanup', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry_cleanup')).bindTips(tr('retry_cleanup')).onClick(() => { Haptics.tap(); this.model.retryCleanup(); })
         }.width('100%').padding({ left: 4, top: 4 })
       }
+      this.safetyApprovalSection()
     }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: 24 }).backgroundColor(Colors.grouped)
   }
 
@@ -4410,8 +4723,17 @@ export struct SettingsPage {
       else if (this.page === 'urgent_calls') UrgentCallSettingsPage({ model: this.model, active: this.active })
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
+      else if (this.page === 'settings_v2' || isSettingsV2CategoryPage(this.page) ||
+        (this.page === '' && this.settingsV2Store.isEnabled(this.model))) {
+        SettingsV2View({
+          model: this.model,
+          category: parseSettingsV2CategoryPage(this.page),
+          onOpen: (targetPage: string) => this.onOpen(targetPage),
+          onStartFirstChat: () => this.onStartFirstChat()
+        })
+      }
       else this.delegatedPage()
-      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog', 'settings_v2'].includes(this.page) && !isSettingsV2CategoryPage(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

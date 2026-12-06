@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -231,13 +233,13 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 		proto.Session{MachineID: "server", SessionID: d.patrolID, Assistant: true, Status: proto.StatusIdle},
 		proto.Session{MachineID: "server", SessionID: d.sideID, Assistant: true, Status: proto.StatusIdle},
 	)
-	sc := h.s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = append(sc.tasks, Task{
-		ID: "task_patrol", Title: "rounds", Prompt: "p", Repeat: repeatInterval, EveryMinutes: 30,
+	sc := h.s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	sc.Tasks = append(sc.Tasks, schedule.Task{
+		ID: "task_patrol", Title: "rounds", Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 		Enabled: true, RunMachineID: "server", RunSessionID: d.patrolID,
 	})
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	return d
 }
 
@@ -327,25 +329,25 @@ func discoveredTestService(t *testing.T) (*Service, *fakeHub) {
 		"box-b": boxBLaunchers,
 	}
 	s := newServiceOn(t, f, &memStore{})
-	s.discoveredAllowAll = false // exercise production opt-in gate
-	if New(Options{}).discoveredAllowAll {
+	s.models().AllowAllDiscovered(false) // exercise production opt-in gate
+	if New(Options{}).models().DiscoveredAllowsAll() {
 		t.Fatal("production Service must enforce discovered opt-in by default")
 	}
 	ctx := context.Background()
-	if err := s.store().PutSetting(ctx, launchersZshrcKey, f.zshrc); err != nil {
+	if err := s.store().PutSetting(ctx, models.LaunchersZshrcKey, f.zshrc); err != nil {
 		t.Fatal(err)
 	}
 	// Add one Persona-managed launcher to verify Core managed entries always stay visible.
-	managed := []storedLauncher{{
+	managed := []models.StoredLauncher{{
 		ManagedLauncher: proto.ManagedLauncher{
 			Name:    "gw-primary",
 			Agent:   "claude",
 			BaseURL: "https://gw.example.com",
 			Model:   "claude-opus-5-5",
 		},
-		Share: shareAll,
+		Share: models.ShareAll,
 	}}
-	if err := s.store().PutSetting(ctx, launchersManagedKey, managed); err != nil {
+	if err := s.store().PutSetting(ctx, models.LaunchersManagedKey, managed); err != nil {
 		t.Fatal(err)
 	}
 	return s, f

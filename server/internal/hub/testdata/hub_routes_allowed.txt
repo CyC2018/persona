@@ -60,6 +60,8 @@ GET /api/v1/machines/{mid}/codex-settings
 GET /api/v1/machines/{mid}/dirs
 GET /api/v1/machines/{mid}/doctor
 GET /api/v1/machines/{mid}/file
+GET /api/v1/machines/{mid}/file/archive
+GET /api/v1/machines/{mid}/file/archive/entry
 GET /api/v1/machines/{mid}/file/convert
 GET /api/v1/machines/{mid}/file/download
 GET /api/v1/machines/{mid}/file/thumb
@@ -221,6 +223,7 @@ POST /api/v1/notify
 POST /api/v1/phone/runtime-cli
 POST /api/v1/sessions
 POST /api/v1/sessions/{mid}/{sid}/agent-messages
+POST /api/v1/sessions/{mid}/{sid}/annotation-messages # paired-device admission and receipt for the existing message relay
 POST /api/v1/sessions/{mid}/{sid}/attach
 POST /api/v1/sessions/{mid}/{sid}/clear
 POST /api/v1/sessions/{mid}/{sid}/close

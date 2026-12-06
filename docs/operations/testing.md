@@ -77,7 +77,7 @@ messages apply, the sleep ratchet's never-raise check included, and the merge is
 baseline than `main` has it; a file the PR leaves under its baseline merges, as the checkers pass it. A file `main` already fails is
 left to its own fix unless the PR moves it further; a file both sides change in conflicting ways is left to the merge, which refuses
 it. It does not hold a changed file to its count at the base the way the checkers' `--base` mode does. A new per-file ratchet goes
-into that script's `RATCHETS` too. A PR that changes a Markdown file under `docs/`, a `CLAUDE.md` or an `AGENTS.md` also gets the checks that read the docs as a whole on its merge (`scripts/ci/merge_docs_checks.py`: `scripts/test/test_doc_paths.py`, `test_doc_sections.py`, `test_doc_go_paths.py`, `scripts/ci/claude_md_size_ratchet.py`; a check `main` already fails is left to its own fix). It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
+into that script's `RATCHETS` too. A PR that changes a Markdown file under `docs/`, a `CLAUDE.md` or an `AGENTS.md` also gets the checks that read the docs as a whole on its merge (`scripts/ci/merge_docs_checks.py`: `scripts/test/test_doc_paths.py`, `test_doc_sections.py`, `test_doc_go_paths.py`, `scripts/ci/claude_md_size_ratchet.py`; a check `main` already fails is left to its own fix). The Go files a PR adds or changes under `server/` and `sdk/go/` must be gofmt-formatted as the PR has them (`scripts/ci/merge_gofmt.py`, #23824: only CI's server lane checked formatting, after the merge). It also refuses a merge that raises any count baseline the PR edits (#22564; its docstring has
 the reading of each format, moves and new ratchets): no count may rise and no entry, line or list item may be added.
 With `lanes=auto`, the base defaults to `origin/main`; an explicit `base` is resolved to a commit once, in `changes`, and the guards use that commit.
 
@@ -259,6 +259,11 @@ production signing and publication need devices, explicit lab inputs or secrets;
 The stock iOS unit-test simulator is granted Reminders access for the synthetic CI app, and `TEST_RUNNER_PERSONA_EVENTKIT_ROUNDTRIP=1`
 runs the existing EventKit create/list/update/delete round-trip against its disposable store. This does not use a personal device or account.
 Platform-gated and explicitly opt-in tests still report their own skips; they are not evidence of device/live integration coverage.
+UI test runs (#24082): a UI test class finds its mock hub through one environment variable (`PERSONA_MOCK_HUB`, or the
+class's own in older classes) and skips every test without it, while `xcodebuild` still prints `TEST SUCCEEDED`. Read such a
+run with `python3 scripts/ci/apple_ui_result.py <bundle.xcresult> [--allow-skip Class/test …]`: it passes only when every test
+ran and passed, and names each skipped one. Classes that read their hub through `UITestHub` (`apple/PersonaUITests/UITestHub.swift`)
+fail instead of skipping under `TEST_RUNNER_PERSONA_UI_STRICT=1`, for runs that must not pass on skips (a nightly run).
 On Linux, `test_hub_restart_mac.py` skips its three Mac-only cases; `test_persona_cutover.py` has six optional database/container cases
 without dedicated cutover inputs. The complete manual Python lane still discovers and runs every suite; no failing suite is excluded.
 Manual server CI's Postgres does run ordinary database tests (unlike the old database-free workflow). Specialized offline cutover fixtures requiring extra
@@ -361,20 +366,29 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   itself and holds the domain counts more strictly: every count, one the merge base's baseline lacks included, may not
   rise above its count at the merge base, and a name or allowance its lists add over the merge base's, or a count line
   raised or added so that it gives more room than there, fails unless it followed code that moved
-  (`scripts/test/name_freezes.py moves`; `docs/server/architecture.md` "The rules and their checks").
+  (`scripts/test/name_freezes.py moves`; `docs/server/architecture.md` "The rules and their checks"). A record a move
+  exports, a struct type with an unexported name or no exported field that moved into another of those packages, moves
+  with its code, less the records the move unexported; a new record does not.
   check-fast's diff mode sets it to its merge base for the repo-wide guards, while the hosted server lane, a shallow
-  clone without it, holds them to the baseline only.
+  clone without it, holds them to the baseline only. At merge time `changed_ratchets.py` holds the domain baseline to
+  the same carry, counted on the merge by `merge-pr.sh`'s own copy of archguard (`TestDomainCarry`), when the change
+  moved .go files between packages and raises or adds one of their record lines: those lines may rise together by what
+  the moves carried and no more, the records the merge's code counts there may not pass the base's count and that
+  carry, and they take no allowance the base's lines do not give them. Every other line still never rises.
 - **With no base, only the baseline holds**, so a full-tree run on `main` checks only `count > baseline`. There is no fallback to
   the clone's `origin/main`: it is only as fresh as the last fetch, and main verification pins `HEAD` by SHA without moving it
   (`docs/operations/main-verification.md`), so right after a merge it usually names the parent and would hold the merged files to
   the parent's counts, a limit `merge-pr.sh` does not apply. A hosted run on `main` gets `origin/main` of its own fresh clone, so
   its merge base is `HEAD`. The never-raise checks on the baseline files themselves keep their defaults (the clone's default
   branch for the sleep ratchet, `origin/main` for the prompt-language ratchet). The other ratchets inside `go test`, vitest and the
-  Android scripts know no base and check only the baseline, as does `changed_ratchets.py` at merge time.
+  Android scripts know no base and check only the baseline, as does `changed_ratchets.py` at merge time but for the
+  records of packages a change moved .go files between (above).
 - **Merge time does not hold a file to its merge-base count.** `scripts/hooks/merge-pr.sh` (through `changed_ratchets.py`, which
   covers the sleep and web font ratchets) refuses a merge that raises a count above its baseline, but one that raises a count back
   into the room a fall left merges. check-fast's diff mode refuses that for the sleep ratchet; for the web font and prompt-language
-  ratchets only a hosted run on the branch or a run with `--base` does. A merge-time refusal is a separate change.
+  ratchets only a hosted run on the branch or a run with `--base` does. A merge-time refusal is a separate change. The one
+  exception is the domain record count of packages a change moved .go files between, held at merge time to the base's count and
+  the carry when their lines rise (above).
 - **Lowering is tidying anyone can run.** `python3 scripts/ci/lower_baselines.py` runs each ratchet's own update (all of the table
   but the Inbox book readers, a Go literal lowered by hand) and keeps the result only if it lowered: no raised number, no new entry, no new file (a removed entry or file is a count gone to zero). A ratchet whose
   update fails, or would raise or add (a count above its baseline, the web font's moved file, a prompt-size move between pieces), is
@@ -1459,7 +1473,7 @@ only if the file keeps growing by more than about 150 lines a week without new s
 New-user onboarding states ([onboarding.md](../assistant/onboarding.md) 4.4–4.6, section 5) share these fixtures across web Playwright, Android and iOS / Mac screenshots. Start with `MOCK_READINESS=<scenario>`:
 adds `assistant_readiness`, `machines_add`, `machine_trust`, `builtin_presets`, `launcher_auto_name` to `features`; `GET /api/v1/assistant/readiness[?probe=1]`, `POST …/readiness/dismiss`,
 `POST /api/v1/assistant/warm` (with `readiness`) return hub-shaped data/text (read `server/internal/i18n/locales`, using `Accept-Language`, Chinese if absent).
-`POST /api/v1/assistant/conversations` rejects with scenario codes; `GET /api/v1/launchers/presets` lists built-in providers (directly from `server/internal/assistant/presets_builtin.json`), then mock plugin presets.
+`POST /api/v1/assistant/conversations` rejects with scenario codes; `GET /api/v1/launchers/presets` lists built-in providers (directly from `server/internal/assistant/models/presets_builtin.json`), then mock plugin presets.
 Add/confirm computer (`MOCK_ADD_COMPUTER`) is enabled too; readiness follows machines: in `zero`, add, wait for connection, confirm, then `computer` becomes `ok`.
 
 | Scenario | Computer | Readiness | Start chat |
@@ -1952,7 +1966,7 @@ Inspect simulator logs for missing `DemoHub` APIs:
 Dedicated loopback mock: `python3 scripts/mock/assistant_views_hub.py --port 0 --port-file /tmp/view-hub.port`, system-assigned port; read/pass
 `TEST_RUNNER_PERSONA_MOCK_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/AssistantLiveViewTests`.
 Fixtures `schema/extension/examples/assistant/progress.json`, `progress-updated.json`: initial version 1, `POST /mock/views/update` pushes 2,
-`POST /mock/views/stale` pushes 1 without changing latest snapshot. Actual App checks progress updates in place, one feed row, stale cannot overwrite; light/dark with inspected shots.
+`POST /mock/views/stale` pushes 1 without changing latest snapshot, `POST /mock/views/pin` pushes 2 pinned to the top, with a leading status line and counts, `POST /mock/views/pin-long` the same with its steps listed five times, longer than the open card's share of the page, and `POST /mock/views/pin-new` a newer card that takes the pin (`AssistantPinnedCardTests`, #23000). Actual App checks progress updates in place, one feed row, stale cannot overwrite; light/dark with inspected shots.
 
 `AssistantViewsStoreTests` checks hub-group/chat isolation, monotonic versions, create/snapshot reorder, invalid ownership, reconnect, stale requests after switch, old hub without views.
 `AssistantViewActionStateTests` checks revision ordering of `view_actions`/`assistant_view_action`, preserving selected content/answered state, old formats/other-event action fields, reconnect send recovery.
@@ -2835,14 +2849,17 @@ go run ./scripts/transcribelive -hub <hub address> -token-file <file> -kb <PERSO
 - **Result line and fail-fast checks**: the last line on stdout is `RESULT ...` on success (naming a `failed` minutes
   state without stopping scoring), `TIMEOUT ...` when the final pass does not finish within 40 minutes, or `FAIL ...` on
   any fatal error (including a `failed` final pass, or `<kb>/recordings/<id>/meta.json` not appearing within 60 s of the
-  first upload, which deletes the recording and reports a bad `-kb`).
+  first upload, which reports a bad `-kb`). Once the recording exists, every `FAIL` and `TIMEOUT` deletes it first,
+  unless `-keep`; `report.json`'s `gone_after_delete` says whether the hub answered 404 or 410 afterwards.
 - **Offline rescoring (`-rescore <dir>`)**: recomputes `timing` and `labels` from `<dir>/script.json`,
   `<dir>/frames.json` and `<dir>/hub_segments.json` with no hub and no network, writing `<dir>/rescore.json` and the
   `RESULT` line.
 - **Reusing a longer meeting**: place `<out>/meeting.pcm` (raw signed 16-bit little-endian mono 16 kHz, no header) and
   `<out>/script.json` (JSON array with all six keys `{voice, lang, text, echo, start, end}` on every line, with
-  `"echo": false` written explicitly on non-echo lines; times in seconds on that PCM's clock). Keep a backup of both
-  files: a `script.json` that fails to parse falls back to synthesizing the embedded meeting and overwrites both files.
+  `"echo": false` written explicitly on non-echo lines; times in seconds on that PCM's clock). A `meeting.pcm` whose
+  `script.json` is missing or does not parse stops the run with `FAIL`; neither file is ever overwritten. A script of
+  its own (not the embedded meeting's lines) runs without the embedded meeting's glossary, so the hub's meeting
+  glossary is left as it is.
 - **Zero-cost dry run**: configure the voice extension with the `fake` dialect (`manager.json` only,
   `server/internal/modules/voice/transcribe_fake.go`) and set `PERSONA_VOICE_FAKE_TRANSCRIPT` in its environment to the
   script's `[{start, end, text}]` JSON file. With `<out>/meeting.pcm` and `<out>/script.json` pre-populated, no speech
@@ -2871,6 +2888,15 @@ hub's extension.
   with a 2.0 model and turned on for meeting transcription ([volcengine-speech.md](../extensions/volcengine-speech.md)),
   and a minutes model. The report's `meeting_transcription_extension` then names the Volcengine contribution, and the
   warning about it is expected.
+- **On a hub in use**, with the owner's go-ahead and a budget: run on the hub machine itself, since the transcript's
+  timing (`hub_segments.json`), the billed seconds (`meeting.json`) and the audio's deletion are read from its
+  knowledge base directory and its log; `-remote` reads a hub on another machine over the API but leaves those three
+  out, so criteria 1 and 5 cannot be judged. Use a temporary full device (`personad hub pair`, traded for a device
+  credential and revoked afterwards), `-role off` (Persona stays out of the meeting: no room conversation) and a
+  `-title` that names the recording a test. An imported meeting never changes the hub's meeting glossary, and every
+  run deletes its recording at the end, failed ones too. Waiting for the minutes (the default), each meeting sends the
+  owner one "minutes ready" push, card and channel post; `-no-minutes` deletes the recording as soon as its final pass
+  is final, before its minutes, and then criterion 5's minutes and audio checks are skipped.
 - **The meetings**: three sessions with 2, 3 and 4 speakers from AliMeeting's far-field Test or Eval set (OpenSLR 119,
   CC BY-SA 4.0) or AISHELL-4's test set (OpenSLR 111, CC BY-SA 4.0): each has a multichannel WAV and a Praat TextGrid with
   one tier per speaker. Nothing from them is committed, posted or kept after the check.
@@ -2885,13 +2911,16 @@ hub's extension.
      mixed by #16726's rule, over all sentences and the substantive ones. It also has the speaker count against the
      voices with at least 20 s of speech, the voices over a minute that name no speaker (`merged_voices`), `quality`
      and `covered_seconds`. The `RESULT` line ends with the substantive shares. `-rescore <dir>/<session>` scores
-     again offline.
+     again offline. On a hub in use, add `-role off -title "Speaker check <session> (test, deleted afterwards)"`.
   3. In the hub's log, the replay job's `transcription <n>:` lines start with `replay at …, model …, speakers` and end
      with `done after …: 1 sessions, …, speakers`: one session for the whole pass (more only after a `dropped` line),
      never `no speakers (…)`.
 - **It passes** when every session has:
   1. the final pass `final` with `timing` `exact` in `<dir>/<session>/hub_segments.json`, and `cer_final` at most
-     `cer_live` + 0.02;
+     `cer_live` + 0.02. `cer_live` comes from the `line` frames; with `-role off` the hub sends none, and the tool keeps
+     the live pass's own transcript instead (`hub_segments_live.json`, read from the knowledge base every 2 s until
+     the final pass replaces it). `report.json`'s `live_from` names which; `none` means the live text was not
+     measured, and the criterion fails;
   2. `speakers.state` `ready`, `quality` `ok`, and `covered_seconds` at least 90% of `duration`;
   3. among substantive sentences, `wrong` at most 10% (the 90% target in "Aligning lines to speakers") and
      `unsure` + `unlabelled` at most 20% (the low-quality line);

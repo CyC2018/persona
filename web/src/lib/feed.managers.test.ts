@@ -97,8 +97,24 @@ describe("reading a conversation's feed", () => {
     ],
   };
   const feedPath = "/api/v1/assistant/conversations/c1/feed";
-  const feedRequests = () => calls.filter(({ url }) => url.startsWith(`${feedPath}?`)).map(({ url, header }) => [url, header]);
+  const feedRequests = () => calls.filter(({ url }) => url.startsWith(`${feedPath}?`)).map(({ url, header }) => [url, header] as const);
   const at = "2026-11-10T08:31:00Z";
+
+  it("takes 40 timeline entries when the hub identifies the main conversation", async () => {
+    setRoster(tailRoster);
+    listed("m-home");
+    getState().assistant = { machine_id: "hub", main: "c1", conversations: [] };
+    feedReplies.push({ items: [], watermark: at, older_cursor: "history" }, { items: [] });
+    await loadFeed("c1");
+    await loadEarlierFeed("c1", Date.parse(at));
+    expect(feedRequests().map(([url, manager]) => {
+      const { searchParams: params } = new URL(url, "http://localhost");
+      return { tail: params.get("tail"), older: params.get("older_cursor"), manager };
+    })).toEqual([
+      { tail: "40", older: null, manager: "m-home" },
+      { tail: null, older: "history", manager: "m-home" },
+    ]);
+  });
 
   it.each(["assistant", "m-home"])("pins every tail page to the conversation's manager %s across a default change", async (manager) => {
     setRoster(tailRoster);
@@ -115,10 +131,10 @@ describe("reading a conversation's feed", () => {
     await loadFeed("c1");
     await loadEarlierFeed("c1", Date.parse(at));
     expect(feedRequests()).toEqual([
-      [`${feedPath}?tail=200`, manager],
-      [`${feedPath}?pending_cursor=pending`, manager],
+      [`${feedPath}?tail=200&plans=ref`, manager],
+      [`${feedPath}?pending_cursor=pending&plans=ref`, manager],
       [`${feedPath}?paginate=1&since=${encodeURIComponent(at)}`, manager],
-      [`${feedPath}?older_cursor=history`, manager],
+      [`${feedPath}?older_cursor=history&plans=ref`, manager],
     ]);
   });
 
@@ -136,7 +152,7 @@ describe("reading a conversation's feed", () => {
     await loadFeed("c1");
     expect(getFeedState().feeds.c1).toEqual([item]);
     expect(feedRequests()).toEqual([
-      [`${feedPath}?tail=200`, "assistant"],
+      [`${feedPath}?tail=200&plans=ref`, "assistant"],
       [`${feedPath}?paginate=1`, null],
       [`${feedPath}?paginate=1&since=${encodeURIComponent(at)}`, null],
     ]);

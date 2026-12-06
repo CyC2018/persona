@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import persona.core.domain.tasks.TrayDraft
 import persona.core.designsystem.dense
 import persona.core.designsystem.text
 import androidx.compose.ui.platform.LocalResources
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import persona.core.domain.ChatTaps
 import persona.core.domain.chatBubbles
+import persona.core.domain.waitsAsCodex
 import persona.core.domain.shownUndelivered
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.models.AgentModelPanel
@@ -678,7 +680,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val snapshot = remember(sourceSnapshot, windows) { currentEngineSnapshot(sourceSnapshot, windows) }
     ChatLatestItemEffect(snapshot.items, inputs.onLatestItemChanged)
     val liveItems = rememberChatLiveItems(snapshot.items, snapshot.liveText, snapshot.streamingItemIds)
-    val codexThread = session?.takeIf { it.awaitingFirstMessage && !historyOnly }?.let {
+    val codexThread = session?.takeIf { it.waitsAsCodex && !historyOnly }?.let {
         pageSources.startedThreads.value[key] ?: codexThreadOf(sessionList, it)
     }
     val followSession = chrome.onFollowSession ?: inputs.onContextCleared ?: chrome.onOpenSession
@@ -1528,22 +1530,13 @@ private fun ChatPageActiveFooter(
         }
     }
     if (assistantChat) ctx.taskHost?.let { host ->
-        val namespace = GroupKeys.namespaceOf(ctx.key.machineId)
         val managerChoice = ctx.pageSources.managerChoice.value
         val owner = session?.manager ?: managerChoice.shown
         val allRequests = ctx.pageSources.allRequests.value
         val taps = ctx.pageRequests.taps.value
         val taskKeys = ctx.pageRequests.taskKeys
-        val trayRequests = remember(allRequests, taps, namespace, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId) {
-            val ownedAgents = host.sessions.asSequence()
-                .filter { !it.assistant && (it.manager ?: managerChoice.defaultId) == owner }
-                .map { it.key }
-                .toHashSet()
-            taps.shown(allRequests).filter { request ->
-                GroupKeys.namespaceOf(request.machineId) == namespace &&
-                    (request.sessionKey == ctx.key || request.sessionKey in taskKeys ||
-                        GroupKeys.rawKey(request.sessionKey) in ownedAgents)
-            }
+        val trayRequests = remember(allRequests, taps, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId) {
+            persona.core.domain.tasks.trayRequests(ctx.key, taps.shown(allRequests), host.sessions, taskKeys, owner, managerChoice.defaultId)
         }
         val inboxDrafts = pageTrays.inboxDrafts.value
         val trayInboxDrafts = remember(inboxDrafts, owner, managerChoice.defaultId) {

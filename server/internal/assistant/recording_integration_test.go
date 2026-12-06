@@ -18,6 +18,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,9 +43,9 @@ func TestDayRecapClockIsTheEveningRoutines(t *testing.T) {
 	if h, m := s.eveningClock(); h != 19 || m != 15 {
 		t.Fatalf("off %d:%d", h, m)
 	}
-	sc, _ := s.lockedSchedule(context.Background())
-	sc.tasks = slices.DeleteFunc(sc.tasks, func(t Task) bool { return t.ID == "evening" })
-	sc.mu.Unlock()
+	sc, _ := s.schedule().LockedSchedule(context.Background())
+	sc.Tasks = slices.DeleteFunc(sc.Tasks, func(t schedule.Task) bool { return t.ID == "evening" })
+	sc.Mu.Unlock()
 	if h, m := s.eveningClock(); h != -1 || m != -1 {
 		t.Fatalf("without one %d:%d", h, m)
 	}
@@ -968,11 +970,11 @@ func TestMeetingRoomTools(t *testing.T) {
 func TestMeetingRoomRunsOnTheCLI(t *testing.T) {
 	r := newRoomFixture(t)
 	ctx := context.Background()
-	if err := r.s.store().PutSetting(ctx, modelRecordKey("assistant"), json.RawMessage(`{"revision":1,"binding":{"runtime":"agentsdk"}}`)); err != nil {
+	if err := r.s.store().PutSetting(ctx, models.ModelRecordKey("assistant"), json.RawMessage(`{"revision":1,"binding":{"runtime":"agentsdk"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	main := map[string]any{}
-	if err := r.s.applyModel(ctx, "assistant", main); err != nil || main["runtime"] != nil {
+	if err := r.s.models().ApplyModel(ctx, "assistant", main); err != nil || main["runtime"] != nil {
 		t.Fatalf("the main chat %v %v", main, err)
 	}
 	r.roomUp(meetingRec, "participant")

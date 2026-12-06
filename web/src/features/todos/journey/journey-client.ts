@@ -1,5 +1,6 @@
 import { api, ApiError, enc } from "../../../lib/api";
 import { ownerHeaders } from "../../../lib/manager-choice";
+import type { UIView } from "../../../lib/extension-ui";
 
 export type TodoJourneyEventCode =
   | "created" | "reopened" | "seen" | "start_error" | "cancelled" | "completed"
@@ -50,16 +51,35 @@ export interface TodoJourneyEvent {
   deep_link?: string;
 }
 
-export type TodoJourneyAction = "recipient_invalid" | "expired" | "verify_work" | "answer_decision" | "unblock" | "recheck_stale" | "monitor_running" | "start_or_plan" | "closed" | (string & {});
-export type TodoJourneyTarget = "verification" | "decision" | "blockers" | "agents" | "plan" | undefined;
+export type TodoJourneyAction = "recipient_invalid" | "expired" | "verify_work" | "answer_decision" | "unblock" | "recheck_stale" | "review_wait" | "monitor_running" | "start_or_plan" | "closed" | (string & {});
+export type TodoJourneyTarget = "verification" | "decision" | "blockers" | "wait" | "agents" | "plan" | undefined;
 
 export interface TodoJourneyProgress {
   stage?: string;
   stage_kind?: string;
   stage_done: boolean;
-  runs: { total: number; active: number; succeeded: number; failed: number };
+  runs: { total: number; active: number; unreleased?: number; succeeded: number; failed: number };
   reviews: number;
   decisions: number;
+}
+
+export interface TodoAdaptiveVisual {
+  view: UIView;
+  summary: string;
+  stale: boolean;
+  updated_at: string;
+  sensitivity: "sensitive" | "non_sensitive" | (string & {});
+}
+
+export type TodoJourneyFreshnessSource = "pr_status" | "external_run" | "blocker_resolved" | "machine_online" | (string & {});
+
+/** Public sidecar shape only: the server's fingerprint and raw payload deliberately have no client fields. */
+export interface TodoJourneyFreshnessSignal {
+  source_kind: TodoJourneyFreshnessSource;
+  source_ref: string;
+  summary: string;
+  observed_at: string;
+  material_changed_at: string;
 }
 
 export interface TodoJourney {
@@ -83,6 +103,7 @@ export interface TodoJourney {
     since?: string;
     age_seconds: number;
     ref?: string;
+    wait?: { reason?: string; target?: string; wake_at?: string; until?: string };
   };
   graph: {
     nodes: { id: string; kind: "todo" | "conversation" | "pr" | "session" | (string & {}); label: string; status?: string; deep_link?: string }[];
@@ -90,6 +111,9 @@ export interface TodoJourney {
     truncated: boolean;
   };
   history_limits: string[];
+  adaptive_visual?: TodoAdaptiveVisual;
+  /** Undefined means omitted for a nonfull role, an old server or degraded sidecar; [] is a successful empty read. */
+  freshness_signals?: TodoJourneyFreshnessSignal[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,6 +134,26 @@ function normalizeEvent(value: unknown): TodoJourneyEvent | null {
   };
 }
 
+function normalizeAdaptiveVisual(value: unknown): TodoAdaptiveVisual | undefined {
+  if (!isRecord(value) || !isRecord(value.view) || !Array.isArray(value.view.sections) || typeof value.summary !== "string" ||
+    !value.summary.trim() || typeof value.stale !== "boolean" || typeof value.updated_at !== "string" || typeof value.sensitivity !== "string") return undefined;
+  return { view: value.view as unknown as UIView, summary: value.summary, stale: value.stale, updated_at: value.updated_at, sensitivity: value.sensitivity };
+}
+
+function normalizeFreshnessSignals(value: unknown): TodoJourneyFreshnessSignal[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value.map((entry): TodoJourneyFreshnessSignal | null => {
+    if (!isRecord(entry) || typeof entry.source_kind !== "string" || typeof entry.source_ref !== "string" ||
+      typeof entry.summary !== "string" || !entry.summary.trim() || typeof entry.observed_at !== "string" ||
+      typeof entry.material_changed_at !== "string" || !Number.isFinite(Date.parse(entry.observed_at)) ||
+      !Number.isFinite(Date.parse(entry.material_changed_at))) return null;
+    return { source_kind: entry.source_kind, source_ref: entry.source_ref.trim(), summary: entry.summary.trim(),
+      observed_at: entry.observed_at, material_changed_at: entry.material_changed_at };
+  }).filter((entry): entry is TodoJourneyFreshnessSignal => entry !== null && entry.source_ref !== "");
+  // A malformed nonempty response is unknown, not evidence that no source exists.
+  return value.length === 0 || out.length > 0 ? out : undefined;
+}
+
 /** Loads the additive journey read model only when the lazy detail section asks for it. */
 export async function fetchTodoJourney(id: string, signal?: AbortSignal, manager?: string): Promise<TodoJourney | null> {
   try {
@@ -118,6 +162,8 @@ export async function fetchTodoJourney(id: string, signal?: AbortSignal, manager
       !isRecord(raw.progress.runs) || !isRecord(raw.next_action) || typeof raw.next_action.action !== "string" ||
       typeof raw.next_action.reason !== "string" || !isRecord(raw.graph) || !Array.isArray(raw.graph.nodes) || !Array.isArray(raw.graph.edges)) return null;
     const events = Array.isArray(raw.events) ? raw.events.map(normalizeEvent).filter((event): event is TodoJourneyEvent => event !== null) : [];
+    const adaptiveVisual = normalizeAdaptiveVisual(raw.adaptive_visual);
+    const freshnessSignals = normalizeFreshnessSignals(raw.freshness_signals);
     return {
       todo_id: raw.todo_id,
       title: typeof raw.title === "string" ? raw.title : "",
@@ -132,6 +178,12 @@ export async function fetchTodoJourney(id: string, signal?: AbortSignal, manager
         ...(typeof raw.next_action.target === "string" ? { target: raw.next_action.target as TodoJourneyTarget } : {}),
         ...(typeof raw.next_action.since === "string" ? { since: raw.next_action.since } : {}),
         ...(typeof raw.next_action.ref === "string" ? { ref: raw.next_action.ref } : {}),
+        ...(isRecord(raw.next_action.wait) ? { wait: {
+          ...(typeof raw.next_action.wait.reason === "string" ? { reason: raw.next_action.wait.reason } : {}),
+          ...(typeof raw.next_action.wait.target === "string" ? { target: raw.next_action.wait.target } : {}),
+          ...(typeof raw.next_action.wait.wake_at === "string" ? { wake_at: raw.next_action.wait.wake_at } : {}),
+          ...(typeof raw.next_action.wait.until === "string" ? { until: raw.next_action.wait.until } : {}),
+        } } : {}),
       },
       graph: {
         nodes: raw.graph.nodes as TodoJourney["graph"]["nodes"],
@@ -139,6 +191,8 @@ export async function fetchTodoJourney(id: string, signal?: AbortSignal, manager
         truncated: raw.graph.truncated === true,
       },
       history_limits: Array.isArray(raw.history_limits) ? raw.history_limits.filter((value): value is string => typeof value === "string") : [],
+      ...(adaptiveVisual ? { adaptive_visual: adaptiveVisual } : {}),
+      ...(freshnessSignals !== undefined ? { freshness_signals: freshnessSignals } : {}),
     };
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 501)) return null;

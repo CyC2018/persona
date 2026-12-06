@@ -23,7 +23,7 @@
 | mesh node Upgrade | `jarvis-node` | `persona-node` | 接受两者 | 未协商时使用旧 Upgrade |
 | 会话创建来源 | `started_by_jarvis` | `started_by_persona` | 双读并双输出 | 双读并双输出 |
 | node runtime WS subprotocol | `jarvis-runtime.v1` | `persona-runtime.v1` | 同时接受 | 提供两者，认可任一 |
-| MCP namespace / tools | `jarvis`, `plugin_jarvis`, `mcp__jarvis__*`, `jarvis_settings` | `persona`, `plugin_persona`, `mcp__persona__*`, `persona_settings` | Normalize names without changing permission semantics; always read both transcript namespaces | New assistant and Claude Code Agent sessions register only `persona` after the hub announces `persona_contracts_v1`; the shared Agent `mcp.json` and its `--allowedTools` use the same snapshot; old or unknown hubs and pre-negotiation starts retain both namespaces (details below) |
+| MCP namespace / tools | `jarvis`, `plugin_jarvis`, `mcp__jarvis__*`, `jarvis_settings` | `persona`, `plugin_persona`, `mcp__persona__*`, `persona_settings` | Normalize names without changing permission semantics; always read both transcript namespaces | New assistant and Claude Code Agent sessions register only `persona` after the hub announces `persona_contracts_v1`; the shared Agent `mcp.json` and its `--allowedTools` use the same snapshot; old or unknown hubs and pre-negotiation starts retain both namespaces, and the legacy alias entry runs fold-only with `PERSONA_MCP_ALIAS=1` (exactly the two fold meta-tools); folded meta-call cards name the original tool and an "Always" grant is kept per session and original name in node memory, never as a meta-tool `addRules` rule (details below) |
 | voice delegation | `ask_jarvis` | `ask_persona` | 双读 | 无协商时旧默认 |
 | context/file XML | `jarvis-context`, `jarvis-file` | `persona-context`, `persona-file` | 解析两种，不替换任意用户内容 | 无协商时旧默认，双读 |
 | launcher 来源 | `jarvis` | `persona` | managed launcher 的 typed DTO 双读来源枚举；不修改无关的 `herdr_focus.source` | managed launcher 输出稳定旧枚举；新 reader 精确归一 |
@@ -195,12 +195,55 @@ at every Claude Agent start the node rewrites just this file from `hubSupportsPe
 permission rules never diverge. With the announcement present the file contains only the `persona` server and the
 allow list names only `mcp__persona__<AgentOwnTools>`; without it (old hub, absent feature list, capabilities not
 yet arrived) the file keeps the identical built-in handler under both `persona` and `jarvis` and the allow list
-names both spellings. Node startup (`writeClaudeConfig`) still writes the dual file before the hub handshake, which
-is the safe default for the first connection. The in-node doctor check and `node.doctor.fix` use the live snapshot
+names both spellings. A cold Node startup (`writeClaudeConfig`, before the first hub handshake) still writes the
+dual file as the safe default for a first connection.
+
+A SIGHUP or deploy hot restart replaces the resident Node process; the fresh process starts with the capability
+atomic false and its startup config write could otherwise briefly rewrite the previously confirmed single-namespace
+file back to the dual form before the new `node.configure` arrives (the ST3a HUP boundary). The node therefore
+keeps a small regenerable seed cache, `~/.persona/hub-capabilities.json` (`hub_capability_snapshot.go`), of the
+last snapshot every `node.configure` confirmed. `New` seeds `hubSupportsPersonaContracts()` from that cache, so the
+replacement's startup `mcp.json` write keeps the confirmed policy and no dual-entry window appears; the first
+configure still overwrites the cache with the live snapshot (an empty feature list restores the dual registration
+for an old or downgraded hub). A missing, unreadable or corrupt cache fails safe to the dual default. The file is
+listed in [runtime-layout.md](../operations/runtime-layout.md) as a rebuildable node cache and is not part of the
+backup payload. The in-node doctor check and `node.doctor.fix` use the live snapshot
 (`DoctorOptions.MCPContracts`, wired in `Node.doctorOptions`). Standalone `personad node doctor` accepts either
 generated form and `--fix` writes the dual form when the file is missing or matches neither. The file path and the
 OffLauncher path matching (`mcpConfigsHold` against `agentMCPConfig`) are unchanged, so launcher detection and
 automatic resumes behave exactly as before in both policies.
+
+**Fold-only legacy alias (ST3c).** When the dual registration is generated, the `jarvis` alias entry is a cloned
+registration whose process environment carries `PERSONA_MCP_ALIAS=1` (`compat.MCPRegistrationServers`); the
+canonical `persona` entry is never marked and the two entries do not share an environment map. A `personad mcp`
+process started with that marker (`mcpserver.foldAliasMode`) advertises exactly the two fixed meta-tools
+`persona_tools_search` and `persona_tool_call` in `tools/list` — no core prefix and no second copy of the full
+catalog under the old namespace — while building its local search/dispatch snapshot from every permitted tool even
+when the manager reply did not carry `folding:true` (the old-hub window). Meta calls still unpack to the original
+tool name and run the same `mcp.call` chain, gates and statistics. Without the marker the server behavior is
+unchanged. The marker is a Persona-internal process variable read only by `personad mcp`; it is never sent to a
+model request and is not one of the client environment variables the folding design forbids adding.
+
+**Folded meta-call approval equivalence (ST3b).** When tool folding is active, an Agent's Claude Code sees the two
+meta-tools (they are deliberately absent from `--allowedTools`, so every meta call reaches the PermissionRequest
+hook). The node hook (`node/hooks.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
+pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card from the real inner tool name and
+arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
+classification sees the original action. The same canonical mapping is applied at the other display/tracking
+sites named in the design — tool-view correlation (`node/tool_views.go`), runtime permission interactions
+(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools.go`) — with safe fallback for
+empty names or non-object arguments.
+
+For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
+node's process-memory table (`node/fold_grants.go`): a later meta-call wrapping the same original name is allowed
+by the hook without another card, while a different inner name still gets its own card. The hook never emits an
+`addRules` rule for `persona_tool_call` (or `persona_call`), so "Always" cannot widen into a wildcard over every
+folded tool; a malformed envelope grants nothing and also writes no meta rule. The table is memory-only, bounded
+and concurrency-safe, is cleared with the session clear/retire path and by stale eviction, and never touches disk
+or Claude's settings. Assistant sessions keep their existing path — the assistant's `--allowedTools mcp__persona`
+already allows the whole Persona server and hub-remembered `AlwaysKeys` govern revocation — and do not use the
+node grant table. Hub-side visibility, guest/space/aside/inbox gates, approval cards and per-tool usage continue to
+run under the unpacked original name, so the security boundary is unchanged.
 
 Registration and historical recognition are separate: transcript readers, task completion and supervision folding
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
@@ -501,6 +544,54 @@ changes in it, and polling needs no new route, capability or event.
 | New client, older manager | The older manager ignores `stream` and answers `{text}` as before; the client shows that as one translation of the whole reply (no blocks, so bilingual display shows it under the whole reply). |
 | Older client, new manager | Without `stream` the route answers `{text}` exactly as before. |
 | Any hub | Unchanged: the route was already forwarded to the manager, and each poll is an ordinary request. |
+
+### A pending card's class and actions (`card`, #24104)
+
+`card` (`PendingCard`: `card_class` and the ordered `actions`) is a new optional field on an Agent's card (written by
+the card's own JSON, so a newer hub adds it to a card an older node sent), on a to-do's `ask`, and in the reply-draft and
+write-back feed bodies; a write-back's suggestion also gains the action `later` in `suggestion.actions`. No route,
+column or capability.
+
+| Pair | What happens |
+| --- | --- |
+| Any client, new hub and managers | No client reads `card` yet: each draws its secondary actions by its own rules, as before. The web client reads `suggestion.actions` only for `edit`, and the iPhone client does not read it, so `later` there changes nothing. |
+| A client that reads `card`, older hub or manager | No `card`, or a card made before it (a stored reply draft): the client keeps its own rules. A `card_class` or action key it does not know is treated as absent. |
+
+### A live card pinned to the top of its conversation (#23000)
+
+`pin` is a new optional field of the live-card envelope (`AssistantView`, `schema/extension/view.schema.json`), a closed
+set with one value, `top`. It comes wherever the envelope does: the feed's `views` snapshot, a `view` feed item's
+`body.view` and the `assistant_view` event. The manager sets it only on the progress conversation's card, and a newer
+pinned card takes it from the one before in the same write (the old card's next version carries no pin).
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The client draws the pinned card under the conversation's top bar and leaves it out of the transcript. |
+| New client, older manager | No card carries `pin`; every card stays where it was shown. |
+| Older client, new manager | The older client ignores the field and draws the card in the transcript, where it was shown, as before. |
+| Any client that does not draw the bar | The card stays in the transcript: that is the fallback, not an error. A `pin` value a client does not know is no pin. |
+
+`counts` is a new optional field of the card itself (`View.counts`, a list of at most four `ViewCount`s: `label`,
+`count`, a named `color`), on the card's root only: what the pinned card shows folded, in the hub's words. It travels
+inside the stored card, so it needs no column, route or capability; `wire.StripAssistantFields` takes it out of an
+extension's View with the card's other fields.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The pinned card shows the counts beside its title; the open card keeps them on top. |
+| New client, older manager | No card carries `counts`: the pinned card shows its title and status with no numbers. |
+| Older client, new manager | The older client ignores the field (unknown fields decode as absent) and draws the card as before. |
+
+`needs_look` (#23246) is a new optional field of the card itself (`View.needs_look`, on the card's root only): the
+hub's answer to whether the card still needs the owner's look. It travels inside the stored card like `counts`. An app
+tells the hub the owner opened the card with the card action `opened` on the existing actions route; no new route,
+column or capability.
+
+| Pair | What happens |
+| --- | --- |
+| New client, new manager | The client shows the card as new while `needs_look` is true and sends `opened` when the owner opens it; every device follows the hub's answer. |
+| New client, older manager | No card carries `needs_look`, and an older manager answers `opened` with `400` (not an action the card offers): the client shows nothing as new and ignores that answer. |
+| Older client, new manager | The older client ignores the field and never sends `opened`: the card stays marked for the other devices until one of them opens it or nothing is left on it. |
 
 ### A reply's language (#21695)
 

@@ -38,7 +38,7 @@ import {
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherFailing, launcherHealthStale, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel, routeText } from "../../lib/mesh";
 import { machineDeployment } from "../../lib/machine-deploy";
@@ -64,6 +64,7 @@ import { lazyOverlay } from "../LazyOverlay";
 import { homeUser, LinkSwitch } from "./LinkSwitch";
 import { BrowserSection } from "./BrowserSection";
 import { ComputerSection } from "./ComputerSection";
+import { DesktopSection } from "./DesktopSection";
 import { IPhoneSection } from "./IPhoneSection";
 import { EngineSection } from "./EngineSection";
 import { openNewAgent } from "../../lib/new-agent";
@@ -556,14 +557,18 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
         {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} />}
+        {m.desktop && <DesktopSection mid={mid} desktop={m.desktop} online={online} screenModule={standaloneOn(SCREEN_PAGE)} />}
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
 
         {/* channel health (channel × computer) */}
-        {online && channelHealth.length > 0 && (
+        {(() => {
+          const visibleChannelHealth = channelHealth.filter((r) => !launcherHealthStale(r));
+          if (!online || visibleChannelHealth.length === 0) return null;
+          return (
           <section data-testid="machine-channel-health">
-            <Heading title={t("machines-machinedetail.channel_health")} count={channelHealth.length} />
+            <Heading title={t("machines-machinedetail.channel_health")} count={visibleChannelHealth.length} />
             <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
-              {channelHealth.map((r) => {
+              {visibleChannelHealth.map((r) => {
                 const name = r.channel || r.launcher;
                 const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
                 const notLoggedIn = launcherNotLoggedIn(r);
@@ -589,21 +594,26 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     {failing && r.error && (
                       <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
                     )}
-                    {(r.endpoints?.length ?? 0) > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {r.endpoints!.map((ep) => (
-                          <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
-                            {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
-                          </Pill>
-                        ))}
-                      </div>
-                    )}
+                    {(() => {
+                      const eps = (r.endpoints ?? []).filter((ep) => r.kind === "usage_limit" || !launcherHealthStale(ep));
+                      if (!eps.length) return null;
+                      return (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {eps.map((ep) => (
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                            </Pill>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}
             </div>
           </section>
-        )}
+          );
+        })()}
 
         {/* launchers */}
         <section>

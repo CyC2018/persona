@@ -17,6 +17,10 @@
 {{with .Linked}}
 この件は{{$.Owner}}の進行中タスク「{{.Title}}」（{{.ID}}）に関係します。現在は{{.State}}{{with .Last}}、直近の発言：{{.}}{{end}}。
 返信では進捗を正直に伝え、完成時期は分かる場合だけ書き、不明なら触れません。詳細は agents_list / agent_read で Agent を確認します。
+{{end}}{{with .SuggestedTasks}}
+以下は自動推測された「関連候補」タスクです（未確認・未確定のため、確定進捗として返信したり安易に長期の follow を設定しないでください）：
+{{range .}}- {{quote .Title}}（{{.ID}}）：現在は{{.State}}{{with .Confidence}}、信頼度：{{.}}{{end}}{{with .Last}}、直近の発言：{{quote .}}{{end}}
+{{end}}実際に関係するか確認し、inbox_suggest の task_link で整理してください：正しければ action "confirm"（task_id）、無関係なら action "reject"（再度の誤紐付けを防止）、別タスクなら action "rebind"（task_id, to_task_id）。
 {{end}}{{with .HandoffTargets}}
 引き継ぎ先として選べる既存の会話（kind handoff で machine と session をそのまま指定）：
 {{range .}}- [{{.Role}}]{{with .Title}} {{.}}{{end}}（machine: {{.Machine}}, session: {{.Session}}）
@@ -43,7 +47,7 @@
   - kind conclusion：対応済みで text は結論。outcome は fyi（{{.Owner}}が知るだけ）か done（対応不要）。
   {{.Owner}}が判断する必要があるとき（顧客に返答する前に同僚へ確認するなど）は handback=true にし、確認後あなたへの指示として戻します。
   note は{{.Owner}}が確認するための一、二文で、調査結果、根拠、不足情報を記載。他の会話やソースの件に関係するならその id を related に入れます。
-  相手側の返事待ちでこのターンに確認事項がなければ kind、text などの提案フィールドを付けず、recap と follow だけを渡します（title、summary は上記どおり）。follow は待つ相手（who、空なら相手の返信）、次の手順（next）、再確認までの時間（check_in または具体的な check_at）。
+  待機中でこのターンに確認事項がなければ kind、text などの提案フィールドを付けず、recap と follow だけを渡します（title、summary は上記どおり）。follow は待機対象に応じて target_kind（相手返信待ちは "counterparty"、確定済みの進行中タスク待ちは "task" と task_id、外部対象待ちは "external_entity" と external_ref）、待つ相手（who、空なら相手の返信）、次の手順（next）、再確認までの時間（check_in または具体的な check_at；task は既定 72h）を指定します。
 - 提出後は追加の要約をせずターンを終了。以後の新着、確認、却下はここに届きます。要約だけの変更なら inbox_suggest に recap だけを渡します。
 {{- with .Notes}}
 
@@ -91,6 +95,10 @@ To do: {{or .Task "Understand what the other party needs, investigate the necess
 {{with .Linked}}
 This matter concerns {{$.Owner}}'s ongoing task “{{.Title}}” ({{.ID}}): currently {{.State}}{{with .Last}}; latest words: {{.}}{{end}}.
 State its progress truthfully in the reply. Give a completion time only if supported; otherwise omit it. Use agents_list / agent_read for more detail.
+{{end}}{{with .SuggestedTasks}}
+Unconfirmed candidate tasks (“possibly related”, state: suggested — NOT confirmed yet; do not treat as confirmed progress or blindly set a long follow):
+{{range .}}- {{quote .Title}} ({{.ID}}): currently {{.State}}{{with .Confidence}}, confidence: {{.}}{{end}}{{with .Last}}; latest words: {{quote .}}{{end}}
+{{end}}Verify whether this matter really belongs to a candidate task and settle the link via inbox_suggest task_link: action "confirm" (task_id) if right, "reject" (task_id) if unrelated (prevents repeat mis-links), or "rebind" (task_id, to_task_id) if it belongs to another task.
 {{end}}{{with .HandoffTargets}}
 Eligible existing conversations for kind handoff (pass machine and session verbatim):
 {{range .}}- [{{.Role}}]{{with .Title}} {{.}}{{end}} (machine: {{.Machine}}, session: {{.Session}})
@@ -117,7 +125,7 @@ Eligible existing conversations for kind handoff (pass machine and session verba
   - kind conclusion: you have finished handling it; text is the conclusion. outcome is fyi ({{.Owner}} only needs to know) or done (nothing needs attention).
   For a decision {{.Owner}} must make (for example asking a colleague before replying to a customer), set handback=true: confirmation returns it to you as a direction.
   note is one or two sentences for {{.Owner}} to check: findings, evidence and missing information. If related to matters in other conversations or sources, put their ids in related.
-  If the ball is with the other party and nothing needs {{.Owner}}'s confirmation this turn, omit kind, text and other suggestion fields. Give only recap and follow (title and summary still as above): who to wait for (who, empty for the other party's reply), next step (next), and when to check (check_in or a specific check_at).
+  If waiting and nothing needs {{.Owner}}'s confirmation this turn, omit kind, text and other suggestion fields. Give only recap and follow (title and summary still as above): set target_kind ("counterparty" for a reply, "task" with task_id for an open confirmed task, or "external_entity" with external_ref), who to wait for (who, empty for the other party's reply), next step (next), and when to check (check_in or a specific check_at; task defaults to 72h).
 - After submission, end this turn without another summary. New messages, confirmations and rejections will arrive here. If only the recap needs changing, call inbox_suggest with recap only.
 {{- with .Notes}}
 
@@ -165,6 +173,10 @@ Fewer than 3 pure human historical samples exist here. When drafting kind reply,
 {{with .Linked}}
 这件事说的是{{$.Owner}}正在做的任务「{{.Title}}」（{{.ID}}）：现在{{.State}}{{with .Last}}，它最近说：{{.}}{{end}}。
 回复里照实说这个任务的进度：做到哪了；什么时候好只在看得出来时写，看不出来就不提；要更多细节用 agents_list / agent_read 看它的 Agent。
+{{end}}{{with .SuggestedTasks}}
+以下任务仅为系统猜测的「可能相关」（未确认，尚未生效；不要直接当作已确认进度对外承诺，也不要盲目设长时间 follow）：
+{{range .}}- {{quote .Title}}（{{.ID}}）：现在{{.State}}{{with .Confidence}}，置信度：{{.}}{{end}}{{with .Last}}，最近说：{{quote .}}{{end}}
+{{end}}请先核查该事件是否真的属于对应任务：确认属实用 inbox_suggest 的 task_link（action: "confirm", task_id）确认；不相关用 action: "reject" 否决（防反复错挂）；实际属于另一个任务用 action: "rebind"（task_id, to_task_id）改绑。
 {{end}}{{with .HandoffTargets}}
 可交接的现有对话（kind handoff 时原样传入 machine 和 session）：
 {{range .}}- [{{.Role}}]{{with .Title}} {{.}}{{end}}（machine: {{.Machine}}, session: {{.Session}}）
@@ -191,7 +203,7 @@ Fewer than 3 pure human historical samples exist here. When drafting kind reply,
   - kind conclusion：你已经处理完了，text 是结论；outcome 写 fyi（{{.Owner}}知道就行）或 done（看完发现不用管）。
   要{{.Owner}}拿主意的（比如「先问张三再回客户」），把 handback 设成 true：{{.Owner}}确认后会作为指示交回给你去做。
   note 是一两句你查到了什么、依据在哪、还缺什么，给{{.Owner}}核对用。和别的会话、别的来源里的事有关的，把那件事的 id 写进 related。
-  球在对方那边、这一轮没有要{{.Owner}}确认的东西时，不带 kind、text 等建议字段，只带 recap 和 follow（title、summary 仍按上面的要求写）：follow 写等谁（who，空着就是等对方回复）、下一步（next）、多久后再看（check_in，或 check_at 的具体时间）。
+  需要继续等待且这一轮没有要{{.Owner}}确认的东西时，不带 kind、text 等建议字段，只带 recap 和 follow（title、summary 仍按上面的要求写）：follow 按等待目标填 target_kind（等对方回复填 "counterparty"，等已确认的进行中任务填 "task" 并填 task_id，等外部对象填 "external_entity" 并填 external_ref）、等谁（who，空着就是等对方回复）、下一步（next）、多久后再看（check_in，或 check_at 的具体时间；等任务默认 72h）。
 - 交了就结束这一轮，不用再总结。之后这件事有新消息、{{.Owner}}确认或驳回时会发到这里：只需要更新总结时调 inbox_suggest 只给 recap。
 {{- with .Notes}}
 

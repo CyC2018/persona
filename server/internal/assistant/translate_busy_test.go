@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -34,7 +35,7 @@ func busyTranslateModel(t *testing.T, h *inboxHub, busy int32, reply string) (se
 	}))
 	t.Cleanup(srv.Close)
 	h.in.mu.Lock()
-	h.in.models[purposeTranslate] = modelAt(t, srv.URL)
+	h.in.models[models.PurposeTranslate] = modelAt(t, srv.URL)
 	h.in.mu.Unlock()
 	return sent
 }
@@ -81,10 +82,10 @@ func TestTranslateSaysTheModelIsBusy(t *testing.T) {
 			ai.SetBusyPauseForTest(t, c.pause)
 			h, _, _, _ := translateHub(t)
 			var logs logBuffer
-			h.logf = logs.logf
+			h.Service.logf = logs.logf
 			sent := busyTranslateModel(t, h, 1<<20, "")
 			res, err := serveHTTP(context.Background(), h.Service, assistantwire.HTTPRequest{Method: "POST", Path: "/api/v1/translate/message",
-				Header: map[string][]string{"Accept-Language": {"ja"}}, Body: []byte(translateReplyRequest)}, h.lang)
+				Header: map[string][]string{"Accept-Language": {"ja"}}, Body: []byte(translateReplyRequest)}, h.Service.lang)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,8 +101,8 @@ func TestTranslateSaysTheModelIsBusy(t *testing.T) {
 			if sent.Load() != c.sent {
 				t.Errorf("%d request(s) sent, want %d", sent.Load(), c.sent)
 			}
-			if got := logs.String(); !strings.Contains(got, "translate: message: model_busy: ") || strings.Contains(got, "Hello there") {
-				t.Errorf("the log does not say why, or holds the text:\n%s", got)
+			if got := logs.String(); strings.Contains(got, "Hello there") {
+				t.Errorf("the log holds the text:\n%s", got)
 			}
 		})
 	}

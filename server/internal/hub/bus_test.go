@@ -226,6 +226,8 @@ func TestBusHello(t *testing.T) {
 		Hello: assistantwire.Hello{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(), Locale: "zh-Hans", // the user's language
 			Mutes: &assistantwire.Mutes{Spaces: []string{}, Sessions: []string{}}, // the hub's mutes (none)
 			Pins:  &assistantwire.Pins{Spaces: []string{}, Sessions: []string{}},  // the hub's pins (none)
+			// the hub's session deletion notes of this manager's machines (none): an empty set, not nil, which is an older hub's (#21216)
+			DeletedSessions: &assistantwire.DeletedSessions{Sessions: []assistantwire.DeletedSession{}},
 			// the finished push's timings: the manager's to apply (fleet_push.go there)
 			Notify:      assistantwire.NotifyTimings{DoneDelayMS: 60000, LongTurnMS: 60000, BackgroundHoldMS: 7200000},
 			PersonaView: true, HTMLViews: true, // the cards, always on, for a manager from before #5509
@@ -233,8 +235,8 @@ func TestBusHello(t *testing.T) {
 			ArchivedApart:            true, // it takes a machine's archived rows apart from its list (fleet.archived, #6836)
 			ApprovalMirrors:          true, // display-only approval copies are capability-negotiated per client
 			WebBundleReviewSelection: true}}
-	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and the cards section.
-	want.Hello.QuietPush, want.Hello.PushGradingCards = h.pushGradingForHello(t.Context(), assistantwire.AssistantID)
+	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.
+	want.Hello.QuietPush, want.Hello.PushGradingCards, want.Hello.PushGrading = h.pushGradingForHello(t.Context(), assistantwire.AssistantID)
 	requireThat(t, want.Hello.QuietPush && want.Hello.PushGradingCards != nil, "a hub that never saved the switch should say push grading is on: %+v", want.Hello)
 	requireThat(t, jsonEqual(reply, want), "hello answer %+v, want %+v", reply, want)
 	roster := h.busRoster()

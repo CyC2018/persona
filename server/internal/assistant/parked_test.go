@@ -490,7 +490,7 @@ func TestDigestListsATaskParkedForTheOwnersPriorityCall(t *testing.T) {
 
 // The supervision message for a parked task whose time came, and the briefing's line for one parked for the owner's
 // priority call, as they are read.
-func TestGoldenParked(t *testing.T) {
+func TestGoldenSuperviseParked(t *testing.T) {
 	golden(t, "supervise.parked_due", prompts.RenderSupervise(prompts.Supervise{ParkedDue: true, Entries: sortEntries([]prompts.SuperviseEntry{
 		{ID: "todo_1", Title: "Redraw the toolbar icons", Kind: sigParkedDue, DoneWhen: []string{"icons merged"},
 			Parked: &prompts.SuperviseParked{Reason: "The design team has to pick the icon set first", WaitingOn: parkSomeoneElse,
@@ -576,11 +576,12 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 // A decision recorded on a parked task (#8044): the owner's own call ends a parking that waits for them or for someone
 // else and goes to the task's supervisor; anything else leaves the parking alone.
 
-// ownerAnswersCard has the owner answer a question card of the task's agent (s1 on box) with answer.
+// ownerAnswersCard has the owner answer a question card of the task's agent (s1 on box) with answer. The card is
+// made as the manager makes it when the agent asks (createdCard), so it counts for the task the agent works on.
 func ownerAnswersCard(s *Service, question, answer string) {
 	s.InteractionResolved(context.Background(), InteractionResolved{
-		Interaction: proto.Interaction{ID: "ix_" + randomHex(4), MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
-			Questions: []proto.Question{{Question: question}}},
+		Interaction: createdCard(s, proto.Interaction{ID: "ix_" + randomHex(4), MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
+			Questions: []proto.Question{{Question: question}}}),
 		Resolution: proto.Resolution{Answers: map[string]string{question: answer}}, Status: "resolved"})
 }
 

@@ -145,3 +145,113 @@ export function subscribeSidebarMainTasks(l: () => void): () => void {
     window.removeEventListener("storage", storage);
   };
 }
+
+export const VERIFY_DRAWER_KEY = "persona.labs.verify_drawer";
+const verifyDrawerListeners = new Set<() => void>();
+
+export function verifyDrawerEnabled(): boolean {
+  try {
+    return localStorage.getItem(VERIFY_DRAWER_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeVerifyDrawer(enabled: boolean): boolean {
+  const raw = enabled ? "1" : null;
+  try {
+    if (raw === null) localStorage.removeItem(VERIFY_DRAWER_KEY);
+    else localStorage.setItem(VERIFY_DRAWER_KEY, raw);
+    if (localStorage.getItem(VERIFY_DRAWER_KEY) !== raw) return false;
+  } catch {
+    return false;
+  }
+  verifyDrawerListeners.forEach((listener) => listener());
+  return true;
+}
+
+export function subscribeVerifyDrawer(listener: () => void): () => void {
+  verifyDrawerListeners.add(listener);
+  const storage = (event: StorageEvent) => {
+    if (event.key === null || event.key === VERIFY_DRAWER_KEY) listener();
+  };
+  window.addEventListener("storage", storage);
+  return () => {
+    verifyDrawerListeners.delete(listener);
+    window.removeEventListener("storage", storage);
+  };
+}
+
+export const REVIEW_REPORT_KEY = "persona.labs.review_report";
+
+const reviewReportListeners = new Set<() => void>();
+
+export function reviewReportLab(): boolean {
+  try {
+    return localStorage.getItem(REVIEW_REPORT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeReviewReportLab(on: boolean): boolean {
+  const raw = on ? "1" : null;
+  try {
+    if (raw === null) localStorage.removeItem(REVIEW_REPORT_KEY);
+    else localStorage.setItem(REVIEW_REPORT_KEY, raw);
+    if (localStorage.getItem(REVIEW_REPORT_KEY) !== raw) return false;
+  } catch {
+    return false;
+  }
+  reviewReportListeners.forEach((l) => l());
+  return true;
+}
+
+export function subscribeReviewReportLab(l: () => void): () => void {
+  reviewReportListeners.add(l);
+  const storage = (e: StorageEvent) => {
+    if (e.key === null || e.key === REVIEW_REPORT_KEY) l();
+  };
+  window.addEventListener("storage", storage);
+  return () => {
+    reviewReportListeners.delete(l);
+    window.removeEventListener("storage", storage);
+  };
+}
+
+export const TODO_DETAIL_LAYOUT_KEY = "persona.labs.todo_detail_layout";
+
+const todoDetailLayoutListeners = new Set<() => void>();
+
+export function todoDetailLayout(): boolean {
+  try {
+    return localStorage.getItem(TODO_DETAIL_LAYOUT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeTodoDetailLayout(on: boolean): boolean {
+  const raw = on ? "1" : null;
+  try {
+    if (raw === null) localStorage.removeItem(TODO_DETAIL_LAYOUT_KEY);
+    else localStorage.setItem(TODO_DETAIL_LAYOUT_KEY, raw);
+    if (localStorage.getItem(TODO_DETAIL_LAYOUT_KEY) !== raw) return false;
+  } catch {
+    return false;
+  }
+  todoDetailLayoutListeners.forEach((listener) => listener());
+  return true;
+}
+
+export function subscribeTodoDetailLayout(listener: () => void): () => void {
+  todoDetailLayoutListeners.add(listener);
+  const storage = (event: StorageEvent) => {
+    if (event.key === null || event.key === TODO_DETAIL_LAYOUT_KEY) listener();
+  };
+  window.addEventListener("storage", storage);
+  return () => {
+    todoDetailLayoutListeners.delete(listener);
+    window.removeEventListener("storage", storage);
+  };
+}

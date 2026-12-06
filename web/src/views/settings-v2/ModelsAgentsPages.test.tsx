@@ -1,10 +1,8 @@
 // @vitest-environment jsdom
 // Settings v2 polished ModelsPageV2 & AgentsPage (Refs #23508):
 // - ModelsPageV2: sub-view switching, purpose/translation/agent jumps, consolidated Context Compaction card
-// - AgentsPage: frequency-ordered consolidated cards, lazy Repositories boundary, single tabbed CLI Engines
+// - AgentsPage: frequency-ordered consolidated cards (without duplicate Repositories), single tabbed CLI Engines
 //   card (preserving #settings-* deep links without duplicate "Machines" TOC entries), 1:1 right-rail TOC.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +28,7 @@ vi.hoisted(() => {
 import { initI18n } from "../../i18n";
 import { clearExecutionCatalogCache } from "../../lib/execution";
 import { loadPages } from "../../lib/lazy-page";
+import { writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset } from "../../lib/store";
 import { AgentsPage } from "./AgentsPage";
@@ -170,6 +169,7 @@ beforeEach(async () => {
   mediaState.reduced = false;
   localStorage.clear();
   writeSettingsScrollMode(false);
+  writeSettingsFocusMode(false);
   await initI18n("en");
   reset();
   Object.assign(getState(), {
@@ -194,6 +194,7 @@ afterEach(async () => {
   reset();
   localStorage.clear();
   writeSettingsScrollMode(false);
+  writeSettingsFocusMode(false);
   history.replaceState(null, "", "/settings");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -255,7 +256,52 @@ describe("ModelsPageV2", () => {
     expect(host.querySelector("[data-sv2-models-compaction]")).toBeNull();
   });
 
-  it("mounts cleanly in SettingsV2Shell and preserves General -> Translation model jump", async () => {
+  it("mounts cleanly in SettingsV2Shell, preserves General -> Translation jump, and updates right-rail TOC across Models sub-views", async () => {
+    installMockObservers(840);
+    history.replaceState(null, "", "/settings?tab=models");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush(12);
+
+    expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Models");
+    expect(host.querySelector("[data-sv2-models-page]")).not.toBeNull();
+    expect(host.querySelector('[data-models-page="connections"]')).not.toBeNull();
+
+    const readToc = () =>
+      [...host.querySelectorAll<HTMLButtonElement>('[data-settings-toc="rail"] button')].map((b) => b.textContent?.trim() ?? "");
+
+    // Default Connections sub-view registers clear, deduplicated right-rail TOC entries.
+    const connectionsToc = readToc();
+    expect(connectionsToc).toEqual(["Model accounts added in Persona", "Shared model gateways", "Context Compaction"]);
+    expect(new Set(connectionsToc).size).toBe(connectionsToc.length);
+
+    // Switching to Computers replaces Connections TOC items with Computers groups (no stale hidden-panel entries).
+    const radios = [...host.querySelectorAll<HTMLButtonElement>('[data-models-page] > [role="radiogroup"] [role="radio"]')];
+    await act(async () => radios[1].click());
+    await flush(12);
+    expect(host.querySelector('[data-models-page="computers"]')).not.toBeNull();
+    const computersToc = readToc();
+    expect(computersToc).toEqual(["Engines", "Discovered local tools", "Context Compaction"]);
+    expect(computersToc).not.toContain("Shared model gateways");
+
+    // Switching to Uses replaces Computers TOC items with Uses groups (and omits collapsed override groups).
+    await act(async () => radios[2].click());
+    await flush(12);
+    expect(host.querySelector('[data-models-page="uses"]')).not.toBeNull();
+    const usesToc = readToc();
+    expect(usesToc).toContain("Context Compaction");
+    expect(usesToc.length).toBeGreaterThanOrEqual(2);
+    expect(usesToc).not.toContain("Engines");
+    expect(usesToc).not.toContain("Shared model gateways");
+    expect(new Set(usesToc).size).toBe(usesToc.length);
+  });
+
+  it("preserves General -> Translation model jump into Uses sub-view", async () => {
     history.replaceState(null, "", "/settings?tab=models&view=uses&purpose=translate");
     await act(async () => {
       root.render(
@@ -273,13 +319,7 @@ describe("ModelsPageV2", () => {
 });
 
 describe("AgentsPage", () => {
-  it("keeps Repositories behind a lazyPage boundary", () => {
-    const source = readFileSync(join(__dirname, "AgentsPage.tsx"), "utf8");
-    expect(source).toContain('lazyPage(() => import("../settings/Repositories").then((m) => m.Repositories))');
-    expect(source).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["']\.\.\/settings\/Repositories["']/m);
-  });
-
-  it("renders frequency-ordered consolidated cards, tabbed CLI engines, and 1:1 right-rail TOC without duplicate Machines", async () => {
+  it("renders frequency-ordered consolidated cards without Repositories, tabbed CLI engines, and 1:1 right-rail TOC without duplicate Machines", async () => {
     history.replaceState(null, "", "/settings?tab=agents");
     await act(async () => {
       root.render(
@@ -300,9 +340,9 @@ describe("AgentsPage", () => {
     expect(host.querySelector('[data-settings-row="agent-details"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-row="workflow-board"]')).not.toBeNull();
 
-    // List Display, Repositories, CLI Engines, Agent Folders, and Named Sessions
+    // List Display, CLI Engines, Agent Folders, and Named Sessions (Repositories moved to dedicated page)
     expect(host.querySelector('[data-settings-group="agents-display"]')).not.toBeNull();
-    expect(host.querySelector('[data-settings-group="repositories"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-group="repositories"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="agent-engines"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="herdr-sessions"]')).not.toBeNull();
 
@@ -318,24 +358,24 @@ describe("AgentsPage", () => {
     expect(host.querySelector("#settings-codex")?.getAttribute("aria-selected")).toBe("true");
     expect(host.querySelector('[data-agent-engine-panel="codex"]')).not.toBeNull();
 
-    // 1:1 right-rail TOC lists top-level Groups in order and NEVER leaks duplicate "Machines" entries
+    // 1:1 right-rail TOC lists top-level Groups in order and NEVER leaks duplicate "Machines" or "Repositories" entries
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
     const tocLabels = [...rail!.querySelectorAll("button")].map((b) => b.textContent);
     expect(tocLabels).toEqual([
       "Agent preferences",
       "List Display",
-      "Repositories",
       "CLI Engines",
       "Agent folders",
       "Named Sessions",
     ]);
     expect(tocLabels).not.toContain("Machines");
+    expect(tocLabels).not.toContain("Repositories");
   });
 
   it("deep-links #settings-codex directly to the Codex engine tab and supports keyboard navigation", async () => {
     await act(async () => {
-      root.render(<AgentsPage section="codex" manager="default" />);
+      root.render(<AgentsPage section="codex" />);
     });
     await flush();
 

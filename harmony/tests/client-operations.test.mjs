@@ -14,10 +14,10 @@ registerHooks({
     if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/Markdown')
       return {url:new URL('../core/Markdown.ts',context.parentURL).href,shortCircuit:true};
     if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
+    if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache' || context.parentURL?.endsWith('/BotmuxSettings.ts') && specifier === './BotmuxPresentation') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue'].includes(specifier)) {
+      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
       }
@@ -35,7 +35,7 @@ registerHooks({
     if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
       context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
       if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders' || specifier === '../core/TodoScopeFilter') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders' || specifier === '../core/TodoScopeFilter' || specifier === '../core/TodoDueBuckets') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       if (specifier.startsWith('.')) return {url:new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets',context.parentURL).href,shortCircuit:true};
     }
     if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
@@ -48,7 +48,7 @@ registerHooks({
     if (url.startsWith('client-boundary:')) return {format: 'module', shortCircuit: true, source: `
       export const hilog={info(){}};
       export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
-      export class HubTransport {async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
+      export class HubTransport {constructor(config){globalThis.clientTestTransports?.push(config);} async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
       export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
       export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
       export class SshTunnel { initialize(){} stop(){} async bind(client){this.client=client;} async acquire(){if(globalThis.clientSshAcquire)return globalThis.clientSshAcquire(this.client);return undefined;} async forget(){} }
@@ -2604,4 +2604,69 @@ test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, c
   assert.deepEqual(model.profile.addresses, ['https://alt1.hub.local/', 'https://alt2.hub.local:8443/sub/']);
   assert.equal(saved, 1);
   assert.equal(selectedCalls, 1);
+});
+
+test('ClientModel.updateHubAddresses and selectProfile support LAN http:// alternates while preserving profile.pin', async () => {
+  const lanIp = [192, 168, 1, 44].join('.');
+  const linkLocalIp = [169, 254, 1, 10].join('.');
+  const lanUrl = `http://${lanIp}:8080/`;
+  const model = createClient();
+  const profile = new HubProfile('hub-lan-2', 'Studio', 'https://primary.example.com/');
+  profile.hubId = 'hub-lan-2';
+  profile.pin = 'A'.repeat(43);
+  profile.manager = 'work';
+  model.profile = profile;
+  model.profiles = [profile];
+  model.foreground = true;
+  model.vault = { async get() { return 'synthetic-device-token'; } };
+
+  // updateHubAddresses allows direct LAN http:// alternates alongside https://, and rejects loopback/link-local/untrusted HTTP.
+  let savedProfilesCount = 0;
+  const origSaveProfiles = model.saveProfiles.bind(model);
+  model.saveProfiles = async () => { savedProfilesCount++; await origSaveProfiles(); };
+  model.selectProfile = async () => {};
+  assert.equal(await model.updateHubAddresses('hub-lan-2', [`http://127.0.0.1:8080/`]), false);
+  assert.equal(await model.updateHubAddresses('hub-lan-2', [`http://${linkLocalIp}:8080/`]), false);
+  assert.equal(await model.updateHubAddresses('hub-lan-2', ['http://untrusted.invalid/']), false);
+  const updated = await model.updateHubAddresses('hub-lan-2', [
+    'http://studio.local:8080',
+    'https://backup.example.com',
+    `http://${lanIp}:8080`,
+    'http://[fd12:3456:789a::1]:8080'
+  ]);
+  assert.equal(updated, true);
+  assert.deepEqual(model.profile.addresses, [
+    'http://studio.local:8080/',
+    'https://backup.example.com/',
+    lanUrl,
+    'http://[fd12:3456:789a::1]:8080/'
+  ]);
+  assert.equal(model.profile.pin, 'A'.repeat(43));
+  assert.equal(savedProfilesCount, 1);
+
+  // selectProfile falls back to LAN http://, clears activePin only for the plaintext probe, preserves profile.pin & LAN/HTTPS alternates.
+  delete model.selectProfile;
+  const transportConfigs = [];
+  globalThis.clientTestTransports = transportConfigs;
+  globalThis.clientPairingAddress = async () => 'http://studio.local:8080/';
+  globalThis.clientTestRequest = async () => { throw new Error('stop_after_probe'); };
+  try {
+    await model.selectProfile(model.profile, true);
+    assert.equal(transportConfigs.length >= 1, true);
+    assert.equal(transportConfigs[0].baseUrl, 'http://studio.local:8080/');
+    assert.equal(transportConfigs[0].pin, '', 'activePin must be stripped on plaintext LAN HTTP probe');
+    assert.equal(model.profile.baseUrl, 'http://studio.local:8080/');
+    assert.equal(model.profile.pin, 'A'.repeat(43), 'profile.pin must stay intact for later HTTPS fallback');
+    assert.deepEqual(model.profile.addresses, [
+      'https://primary.example.com/',
+      'https://backup.example.com/',
+      lanUrl,
+      'http://[fd12:3456:789a::1]:8080/'
+    ]);
+  } finally {
+    model.stopReconnect();
+    delete globalThis.clientTestTransports;
+    delete globalThis.clientPairingAddress;
+    delete globalThis.clientTestRequest;
+  }
 });
