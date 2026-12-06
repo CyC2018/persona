@@ -1673,17 +1673,18 @@ func randomHex(n int) string {
 func registerAiSearch(reg *seam.Registry, s *Service) {
 	reg.Register(aisearch.NewModule(s,
 		aisearch.WithLaunchers(func(ctx context.Context, emit func(id, label, provider, model string, cfg ai.Config)) {
-			for _, l := range s.storedLaunchers(ctx) {
-				if l.Kind != "api" && !messagesAPI(l.API) {
+			mc := s.models()
+			for _, l := range mc.StoredLaunchers(ctx) {
+				if l.Kind != "api" && !models.MessagesAPI(l.API) {
 					continue
 				}
-				models := l.Models
-				if len(models) == 0 && strings.TrimSpace(l.Model) != "" {
-					models = []proto.ProviderModel{{ID: l.Model, Name: l.Model}}
+				list := l.Models
+				if len(list) == 0 && strings.TrimSpace(l.Model) != "" {
+					list = []proto.ProviderModel{{ID: l.Model, Name: l.Model}}
 				}
-				for _, pm := range models {
+				for _, pm := range list {
 					if mID := strings.TrimSpace(pm.ID); mID != "" {
-						if cfg, err := s.apiConfig(ctx, ModelBinding{Provider: launcherProvider(l.Name), Model: mID}); err == nil {
+						if cfg, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: models.LauncherProvider(l.Name), Model: mID}); err == nil {
 							id, lbl, prov := aisearch.FormatLauncherOption(l.Name, l.DisplayName, mID, pm.Name)
 							emit(id, lbl, prov, mID, cfg)
 						}
@@ -1691,7 +1692,7 @@ func registerAiSearch(reg *seam.Registry, s *Service) {
 				}
 			}
 			for _, lp := range []string{"legacy.triage", "legacy.ai", "legacy.kb"} {
-				if c := s.legacyModelConfig(ctx, lp); c.BaseURL != "" && c.Model != "" {
+				if c, err := mc.ApiConfig(ctx, assistantwire.ModelBinding{Provider: lp}); err == nil && c.BaseURL != "" && c.Model != "" {
 					emit(lp+"/"+c.Model, c.Model, "hub", c.Model, c)
 				}
 			}
@@ -1715,7 +1716,7 @@ func registerAiSearch(reg *seam.Registry, s *Service) {
 			}
 		}),
 		aisearch.WithRemoteChat(func(ctx context.Context, cfg ai.Config, req ai.Request) (ai.Reply, error) {
-			return s.aiClient(cfg).Chat(ctx, req)
+			return s.models().AiClient(cfg).Chat(ctx, req)
 		}),
 	))
 }
